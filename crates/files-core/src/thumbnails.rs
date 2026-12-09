@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
+//
+// Bounded lazy PNG thumbnail cache supporting:
+// 1. Raster & SVG images via `gdk-pixbuf`
+// 2. PDF first-page rendering via `pdftoppm` (Poppler)
+// 3. Video frame extraction via `ffmpeg`
+// Backed by WAL SQLite LRU byte-budget accounting.
 
-use crate::config::ensure_dir_no_symlink;
+use crate::config::{ensure_dir_no_symlink, write_atomic_no_follow};
 use crate::db::{now_unix_secs, Database, ThumbnailCacheRow};
 use crate::error::{FilesError, FilesResult};
+use crate::fs_listing::EntryCategory;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct ThumbnailCache {
@@ -48,6 +59,44 @@ impl ThumbnailCache {
         max_source_mib: u32,
         cache_limit_mib: u32,
     ) -> FilesResult<PathBuf> {
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let cat = if ext == "pdf" {
+            EntryCategory::Pdf
+        } else if matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v") {
+            EntryCategory::Video
+        } else {
+            EntryCategory::Image
+        };
+        self.get_or_generate_for_category(
+            source_path,
+            cat,
+            target_px,
+            max_source_mib,
+            cache_limit_mib,
+        )
+    }
+
+    pub fn get_or_generate_for_category(
+        &self,
+        source_path: &Path,
+        category: EntryCategory,
+        target_px: u32,
+        max_source_mib: u32,
+        cache_limit_mib: u32,
+    ) -> FilesResult<PathBuf> {
+        if !matches!(
+            category,
+            EntryCategory::Image | EntryCategory::Pdf | EntryCategory::Video
+        ) {
+            return Err(FilesError::Unsupported(
+                "Thumbnails are only supported for Image, PDF, and Video files".into(),
+            ));
+        }
+
         let lmeta = fs::symlink_metadata(source_path)?;
         let meta = if lmeta.file_type().is_symlink() {
             fs::metadata(source_path)?
@@ -62,21 +111,26 @@ impl ThumbnailCache {
             || !ftype.is_file()
         {
             return Err(FilesError::Unsupported(
-                "Thumbnails are only supported for regular image files".into(),
+                "Thumbnails are refused for non-regular / device nodes".into(),
             ));
         }
 
-        let max_source_bytes = (max_source_mib as u64).saturating_mul(1024 * 1024);
+        let max_source_bytes = match category {
+            EntryCategory::Image => (max_source_mib as u64).saturating_mul(1024 * 1024),
+            EntryCategory::Pdf => (max_source_mib as u64).saturating_mul(4 * 1024 * 1024),
+            EntryCategory::Video => 4096u64 * 1024 * 1024,
+            _ => 0,
+        };
         if meta.len() == 0 || meta.len() > max_source_bytes {
             return Err(FilesError::Unsupported(format!(
-                "Image size {} exceeds thumbnail source limit",
+                "Source file size {} exceeds thumbnail source limit",
                 meta.len()
             )));
         }
 
         let source_mtime = meta.mtime();
         let source_size = meta.len();
-        let clamped_px = target_px.clamp(32, 256);
+        let clamped_px = target_px.clamp(32, 320);
         let key = Self::compute_cache_key(source_path, clamped_px);
 
         if let Some(existing) = self.db.lookup_thumbnail(&key)? {
@@ -87,26 +141,29 @@ impl ThumbnailCache {
             {
                 return Ok(cached_file);
             }
-            // Stale entry detected: remove outdated PNG file and regenerate
             let _ = fs::remove_file(&cached_file);
             let _ = self.db.remove_thumbnail_row(&key);
         }
 
         ensure_dir_no_symlink(&self.cache_dir, 0o700)?;
-        let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(
-            source_path,
-            clamped_px as i32,
-            clamped_px as i32,
-            true,
-        )
-        .map_err(|e| FilesError::Unsupported(format!("Image decode failed: {e}")))?;
 
-        let png_bytes = pixbuf
-            .save_to_bufferv("png", &[])
-            .map_err(|e| FilesError::Io(format!("PNG thumbnail encode failed: {e}")))?;
+        let png_bytes = match category {
+            EntryCategory::Image => decode_image_to_png(source_path, clamped_px)?,
+            EntryCategory::Pdf => {
+                render_pdf_first_page_to_png(&self.cache_dir, source_path, clamped_px)?
+            }
+            EntryCategory::Video => {
+                extract_video_frame_to_png(&self.cache_dir, source_path, clamped_px)?
+            }
+            _ => {
+                return Err(FilesError::Unsupported(
+                    "Unsupported thumbnail category".into(),
+                ));
+            }
+        };
 
         let thumb_path = self.cache_dir.join(format!("{key}.png"));
-        crate::config::write_atomic_no_follow(&thumb_path, &png_bytes, 0o600)?;
+        write_atomic_no_follow(&thumb_path, &png_bytes, 0o600)?;
 
         let row = ThumbnailCacheRow {
             cache_key: key,
@@ -146,4 +203,118 @@ impl ThumbnailCache {
         }
         Ok(count)
     }
+}
+
+fn find_tool_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn decode_image_to_png(source_path: &Path, clamped_px: u32) -> FilesResult<Vec<u8>> {
+    let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(
+        source_path,
+        clamped_px as i32,
+        clamped_px as i32,
+        true,
+    )
+    .map_err(|e| FilesError::Unsupported(format!("Image decode failed: {e}")))?;
+
+    pixbuf
+        .save_to_bufferv("png", &[])
+        .map_err(|e| FilesError::Io(format!("PNG thumbnail encode failed: {e}")))
+}
+
+fn render_pdf_first_page_to_png(
+    cache_dir: &Path,
+    source_path: &Path,
+    clamped_px: u32,
+) -> FilesResult<Vec<u8>> {
+    let pdftoppm = find_tool_in_path("pdftoppm").ok_or_else(|| {
+        FilesError::Unsupported("pdftoppm (poppler) is not installed for PDF thumbnails".into())
+    })?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_prefix = cache_dir.join(format!(".pdf_tmp_{pid}_{seq}"));
+    let tmp_png = cache_dir.join(format!(".pdf_tmp_{pid}_{seq}.png"));
+
+    let status = Command::new(pdftoppm)
+        .args([
+            "-png",
+            "-f",
+            "1",
+            "-l",
+            "1",
+            "-singlefile",
+            "-scale-to",
+            &clamped_px.to_string(),
+        ])
+        .arg(source_path)
+        .arg(&tmp_prefix)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let result = match status {
+        Ok(st) if st.success() && tmp_png.is_file() => fs::read(&tmp_png).map_err(FilesError::from),
+        _ => Err(FilesError::Unsupported(
+            "PDF page rendering failed via pdftoppm".into(),
+        )),
+    };
+    let _ = fs::remove_file(&tmp_png);
+    result
+}
+
+fn extract_video_frame_to_png(
+    cache_dir: &Path,
+    source_path: &Path,
+    clamped_px: u32,
+) -> FilesResult<Vec<u8>> {
+    let ffmpeg = find_tool_in_path("ffmpeg").ok_or_else(|| {
+        FilesError::Unsupported("ffmpeg is not installed for video thumbnails".into())
+    })?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_png = cache_dir.join(format!(".vid_tmp_{pid}_{seq}.png"));
+    let scale_arg = format!("scale={clamped_px}:-2");
+
+    for seek_pos in ["00:00:01", "00:00:00"] {
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-ss",
+                seek_pos,
+                "-i",
+            ])
+            .arg(source_path)
+            .args(["-frames:v", "1", "-vf", &scale_arg])
+            .arg(&tmp_png)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        if matches!(status, Ok(st) if st.success()) && tmp_png.is_file() {
+            let bytes = fs::read(&tmp_png);
+            let _ = fs::remove_file(&tmp_png);
+            return bytes.map_err(FilesError::from);
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_png);
+    Err(FilesError::Unsupported(
+        "Unable to decode video frame via ffmpeg".into(),
+    ))
 }

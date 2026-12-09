@@ -521,3 +521,145 @@ fn thumbnails_fifo_preview_safety_config_recovery_and_custom_action_argv() {
     assert_eq!(argv.len(), 4);
     assert_eq!(argv[1], dangerous_file.as_os_str());
 }
+
+#[test]
+fn extended_backends_pdf_video_xattr_index_7z_zstd_and_xbel() {
+    let (_tmp, core) = make_test_core();
+    let ws = core.paths.home_dir.join("BackendLab");
+    fs::create_dir_all(&ws).expect("create BackendLab");
+
+    // 1. xattr + SQLite Metadata Backend (Tags, Star Rating, Comment)
+    let annotated_doc = ws.join("design_spec.md");
+    fs::write(&annotated_doc, "# Spec\nUniqueTokenAlpha99 inside body\n").expect("write spec");
+    let ann = files_core::metadata::ItemAnnotation {
+        tags: vec!["banyux".into(), "urgent".into()],
+        rating: 5,
+        comment: "Approved executive design".into(),
+    };
+    files_core::metadata::write_item_annotation(&core.db, &annotated_doc, &ann)
+        .expect("write annotation");
+    let loaded_ann = files_core::metadata::read_item_annotation(Some(&core.db), &annotated_doc);
+    assert_eq!(loaded_ann.rating, 5);
+    assert_eq!(loaded_ann.tags, vec!["banyux", "urgent"]);
+    assert_eq!(loaded_ann.comment, "Approved executive design");
+
+    // 2. SQLite Search Index Backend + Content Grep + Tag/Rating Search
+    let cancel = AtomicBool::new(false);
+    let indexed_cnt =
+        files_core::search::rebuild_search_index_for_directory(&core.db, &ws, &cancel)
+            .expect("build index");
+    assert!(indexed_cnt >= 1);
+
+    let mut q_idx = SearchQuery::simple_recursive(ws.clone(), "design_spec", false);
+    q_idx.use_index_backend = true;
+    q_idx.db = Some(core.db.clone());
+    q_idx.content_contains = Some("UniqueTokenAlpha99".into());
+    q_idx.tag_filter = Some("urgent".into());
+    q_idx.min_rating = Some(4);
+    let snap_idx = run_search_blocking(&q_idx, &cancel);
+    assert_eq!(snap_idx.backend_used, "SQLite Search Index");
+    assert_eq!(snap_idx.results.len(), 1);
+    assert_eq!(snap_idx.results[0].name, "design_spec.md");
+
+    // 3. .tar.zst (Zstandard) and .7z (7-Zip) full creation + preview + extraction roundtrip
+    for fmt in [ArchiveFormat::TarZst, ArchiveFormat::SevenZip] {
+        let ar_file = ws.join(format!("bundle.{}", fmt.extension()));
+        let out_dir = ws.join(format!("ext_{}", fmt.extension().replace('.', "_")));
+        create_archive(std::slice::from_ref(&annotated_doc), &ar_file, fmt)
+            .expect("create zst/7z archive");
+        let manifest = preview_archive(&ar_file).expect("preview zst/7z");
+        assert!(manifest.total_entries >= 1);
+        let extracted = extract_archive(&ar_file, &out_dir).expect("extract zst/7z");
+        assert!(extracted >= 1);
+        assert!(out_dir.join("design_spec.md").is_file());
+    }
+
+    // 4. PDF First-Page Visual Renderer Backend (`pdftoppm`)
+    let pdf_path = ws.join("sample_one_page.pdf");
+    let minimal_pdf = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >> endobj\n\
+4 0 obj << /Length 44 >> stream\n\
+0.15 0.39 0.92 rg 20 20 160 160 re f\n\
+endstream endobj\n\
+xref\n\
+0 5\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000115 00000 n \n\
+0000000202 00000 n \n\
+trailer << /Size 5 /Root 1 0 R >>\n\
+startxref\n\
+296\n\
+%%EOF\n";
+    fs::write(&pdf_path, minimal_pdf).expect("write pdf");
+    let pdf_thumb = core
+        .thumbnails
+        .get_or_generate_for_category(&pdf_path, EntryCategory::Pdf, 128, 32, 128)
+        .expect("render PDF page 1 via pdftoppm");
+    assert!(pdf_thumb.is_file());
+
+    // 5. Video Frame Thumbnail (`ffmpeg`) + `ffprobe` Media Metadata Backend
+    let vid_path = ws.join("clip_test.mp4");
+    let ff_status = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x120:d=1",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&vid_path)
+        .status()
+        .expect("spawn ffmpeg synthetic clip");
+    assert!(ff_status.success());
+
+    let vid_info = files_core::preview::build_selection_information(
+        &vid_path,
+        true,
+        true,
+        64,
+        32,
+        128,
+        Some(&core.thumbnails),
+    )
+    .expect("build video preview");
+    match vid_info.preview {
+        Some(PreviewPayload::Media {
+            resolution,
+            thumbnail_path,
+            ..
+        }) => {
+            assert_eq!(resolution, Some((160, 120)));
+            assert!(thumbnail_path.is_some_and(|p| p.is_file()));
+        }
+        other => panic!("expected Media preview with ffprobe resolution & frame, got {other:?}"),
+    }
+
+    // 6. Freedesktop `recently-used.xbel` & `/proc/mounts` Partitions Backend
+    let data_root = core.paths.data_dir.parent().expect("data_root");
+    let xbel_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <xbel version=\"1.0\">\n\
+           <bookmark href=\"file://{}\" added=\"2026-12-09T15:00:00Z\"/>\n\
+         </xbel>\n",
+        annotated_doc.display()
+    );
+    fs::write(data_root.join("recently-used.xbel"), xbel_xml).expect("write xbel");
+    let recent_xbel = files_core::desktop::parse_freedesktop_recently_used_xbel(data_root, 10);
+    assert_eq!(recent_xbel, vec![annotated_doc]);
+
+    let devs = files_core::desktop::list_mounted_and_removable_devices();
+    assert!(
+        devs.iter().any(|d| d.total_bytes > 0 && d.is_mounted),
+        "expected real mounted block partition with statvfs capacity"
+    );
+}

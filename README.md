@@ -8,15 +8,15 @@ Designed for **BANYUX OS**, **Ubuntu 24.04+**, **Arch Linux**, and compatible Li
 
 ## Key Capabilities
 
-- **Virtualized Views (`Details`, `Icons`, `Compact`)**: Uses `gio::ListStore` with `gtk4::ColumnView` and `gtk4::GridView` so 10,000-file directories allocate widgets only for visible viewport rows.
+- **Virtualized Views (`Icons`, `Compact`, `Details`)**: Defaults to a spacious full-color **Icon Grid** (`64 px` icons/thumbnails + file type + live folder item counts `3 items` / byte sizes) with a 1-click segmented `[Icons | Compact | Details]` switcher and center-docked tabs directly above the file canvas.
 - **Dolphin-Inspired Dual-Pane Split View (`F3`)**: Independent paths, selections, and back/forward stacks per pane, `Tab` focus switching, cross-pane drag-and-drop, and 1-key **Copy -> Split (`F5`)** / **Move -> Split (`F6`)**.
-- **Multi-Tab Workspace**: Create (`Ctrl+T`), close (`Ctrl+W`), duplicate, reorder, cycle (`Ctrl+Tab`), reopen recently closed tabs (`Ctrl+Shift+T`), and restore sessions across restarts via WAL SQLite.
-- **Hybrid Breadcrumb & Editable Location Capsule**: Interactive path breadcrumbs that toggle into a full path/URI field (`Ctrl+L`) supporting `/`, `~/...`, `file://`, `trash://`, and `recent://`.
-- **Safe File Operations & Transfer Queue**: Background streaming 64 KiB chunked Copy/Move, Bulk Rename (`#` counter pattern & Find/Replace with live preview), Duplicate, Symlinks, interactive Unix `rwx` Permissions editor, Freedesktop Trash with 1-click restoration, and no-follow-symlink permanent delete.
-- **Asynchronous Search (`Ctrl+F`)**: Cancellable search across Current Folder, Recursive Subfolders, Home, or Custom Path with filename, extension, category, byte-size, and modification-age filters plus **Reveal in Parent Folder**.
-- **Information & Preview Panel (`F11`)**: Bounded previews for images (with lazy LRU-cached PNG thumbnails and dimensions), text/code, archive manifests, PDF headers, and media metadata, refusing special `/dev`/FIFO nodes before `open()`.
-- **Hardened Archive Integration**: Create, preview, and extract `.zip`, `.tar`, `.tar.gz`, and `.tar.xz` (plus optional `.7z` extraction), protected against Zip-Slip and symlink directory traversal.
-- **Places, Devices & Terminal**: XDG standard folders, drag-and-drop user Bookmarks, GIO/GVFS mounted and removable drives (Mount/Unmount/Eject), and shell-free **Open in Terminal (`F4`)**.
+- **Complete Media, Document & Metadata Backends**:
+  - **PDF First-Page Visual Renderer (`pdftoppm`)** and **Video Frame Extractor (`ffmpeg`)** cached in the bounded SQLite LRU thumbnail store.
+  - **Audio/Video Stream Probe (`ffprobe`)** reporting real codecs, pixel resolution, and duration.
+  - **Linux Extended Attributes (`xattr`) + WAL SQLite Metadata**: Interactive **5-Star Rating** (`user.baloo.rating`), **Tags** (`user.xdg.tags`), and **Comment** (`user.xdg.comment`) compatible with KDE Dolphin and Freedesktop desktops.
+- **Multi-Backend Asynchronous Search (`Ctrl+F`)**: Supports live filesystem walk, on-demand **SQLite Search Index cache** (zero background daemon), optional external **`plocate`/`locate`**, **File Content Grep (`Contains text...`)**, and **Tag / Star Rating** filters.
+- **Hardened Multi-Format Archives**: Create, preview, and extract `.zip`, `.tar`, `.tar.gz`, `.tar.zst` (Zstandard), `.tar.xz`, and `.7z` asynchronously via the background Transfer Queue, protected against Zip-Slip and symlink traversal.
+- **Storage Partitions, GVFS Remote Network & Freedesktop Recent Files**: Displays system/removable partitions (`root`, `boot`, `efi`, USB/NVMe) with live Cobalt disk capacity meters, mounts `sftp://` / `smb://` / `ftp://` / `davs://` shares via GVFS, parses `~/.local/share/recently-used.xbel`, and launches **Open in Terminal (`F4`)** directly via `execve`.
 
 ---
 

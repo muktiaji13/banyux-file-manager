@@ -22,6 +22,7 @@ pub enum ArchiveFormat {
     Tar,
     TarGz,
     TarXz,
+    TarZst,
     SevenZip,
 }
 
@@ -32,6 +33,7 @@ impl ArchiveFormat {
             Self::Tar => "TAR Archive",
             Self::TarGz => "TAR.GZ Compressed Archive",
             Self::TarXz => "TAR.XZ Compressed Archive",
+            Self::TarZst => "TAR.ZST Zstandard Archive",
             Self::SevenZip => "7-Zip Archive",
         }
     }
@@ -42,6 +44,7 @@ impl ArchiveFormat {
             Self::Tar => "tar",
             Self::TarGz => "tar.gz",
             Self::TarXz => "tar.xz",
+            Self::TarZst => "tar.zst",
             Self::SevenZip => "7z",
         }
     }
@@ -68,6 +71,8 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::TarGz)
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
         Some(ArchiveFormat::TarXz)
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        Some(ArchiveFormat::TarZst)
     } else if lower.ends_with(".tar") {
         Some(ArchiveFormat::Tar)
     } else if lower.ends_with(".zip") {
@@ -220,7 +225,7 @@ pub fn preview_archive(path: &Path) -> FilesResult<ArchiveManifest> {
         }
         ArchiveFormat::Tar => preview_tar_reader(File::open(path)?, format),
         ArchiveFormat::TarGz => preview_tar_reader(GzDecoder::new(File::open(path)?), format),
-        ArchiveFormat::TarXz => preview_external_bsdtar(path, format),
+        ArchiveFormat::TarXz | ArchiveFormat::TarZst => preview_external_bsdtar(path, format),
         ArchiveFormat::SevenZip => preview_external_7z(path),
     }
 }
@@ -361,7 +366,9 @@ pub fn extract_archive(archive_path: &Path, destination_dir: &Path) -> FilesResu
         ArchiveFormat::TarGz => {
             extract_tar_reader_safe(GzDecoder::new(File::open(archive_path)?), destination_dir)
         }
-        ArchiveFormat::TarXz => extract_bsdtar_validated(archive_path, destination_dir),
+        ArchiveFormat::TarXz | ArchiveFormat::TarZst => {
+            extract_bsdtar_validated(archive_path, destination_dir)
+        }
         ArchiveFormat::SevenZip => extract_7z_validated(archive_path, destination_dir),
     }
 }
@@ -613,7 +620,8 @@ pub fn create_archive(
             let enc = GzEncoder::new(f, Compression::default());
             write_tar_sources(sources, enc)
         }
-        ArchiveFormat::TarXz => create_tar_xz_external(sources, output_archive),
+        ArchiveFormat::TarXz => create_tar_compressed_external(sources, output_archive, "--xz"),
+        ArchiveFormat::TarZst => create_tar_compressed_external(sources, output_archive, "--zstd"),
         ArchiveFormat::SevenZip => create_7z_external(sources, output_archive),
     }
 }
@@ -691,12 +699,16 @@ fn write_tar_sources<W: Write>(sources: &[PathBuf], writer: W) -> FilesResult<()
     Ok(())
 }
 
-fn create_tar_xz_external(sources: &[PathBuf], output_archive: &Path) -> FilesResult<()> {
+fn create_tar_compressed_external(
+    sources: &[PathBuf],
+    output_archive: &Path,
+    compression_flag: &str,
+) -> FilesResult<()> {
     let bin = find_executable_in_path("bsdtar")
         .or_else(|| find_executable_in_path("tar"))
         .ok_or_else(|| FilesError::Unsupported("bsdtar / tar not found".into()))?;
     let mut cmd = Command::new(bin);
-    cmd.arg("-cJf").arg(output_archive);
+    cmd.arg("-cf").arg(output_archive).arg(compression_flag);
     for src in sources {
         let parent = src.parent().unwrap_or_else(|| Path::new("/"));
         let name = src
@@ -715,11 +727,33 @@ fn create_tar_xz_external(sources: &[PathBuf], output_archive: &Path) -> FilesRe
 
 fn create_7z_external(sources: &[PathBuf], output_archive: &Path) -> FilesResult<()> {
     let bin = find_executable_in_path("7z")
+        .or_else(|| find_executable_in_path("7zz"))
         .ok_or_else(|| FilesError::Unsupported("7z utility is not installed".into()))?;
+    if output_archive.exists() {
+        let _ = fs::remove_file(output_archive);
+    }
+    let first_parent = sources[0].parent().map(Path::to_path_buf);
+    let same_parent = first_parent.as_ref().is_some_and(|fp| {
+        sources
+            .iter()
+            .all(|s| s.parent() == Some(fp.as_path()) && s.file_name().is_some())
+    });
+
     let mut cmd = Command::new(bin);
-    cmd.arg("a").arg("-y").arg(output_archive);
-    for src in sources {
-        cmd.arg(src);
+    cmd.args(["a", "-bd", "-y"]).arg(output_archive);
+    if same_parent {
+        if let Some(fp) = first_parent {
+            cmd.current_dir(fp);
+            for src in sources {
+                if let Some(name) = src.file_name() {
+                    cmd.arg(name);
+                }
+            }
+        }
+    } else {
+        for src in sources {
+            cmd.arg(src);
+        }
     }
     let out = cmd.output()?;
     if !out.status.success() {

@@ -1,25 +1,34 @@
 # BANYUX File Manager - Feature Reference
 
-## 1. Browsing & Virtualized Views
-- **Three Virtualized View Modes**:
-  - **Details List (`Ctrl+3`)**: Resizable `gtk4::ColumnView` displaying Icon, Name (with symlink emblem and broken-link indicator), Size, Type, Modified timestamp, and Unix `rwx` Permissions.
-  - **Icon Grid (`Ctrl+1`)**: Responsive `gtk4::GridView` with lazy background PNG thumbnails and adjustable icon zoom (`24 px` to `128 px`).
+## 1. Ergonomic Workspace & Full-Color Virtualized Views
+- **Three Virtualized View Modes** (1-click segmented switcher `[Icons | Compact | Details]`):
+  - **Icon Grid (`Ctrl+1`, Default)**: Spacious `126 px` cards with full-color Freedesktop themed icons (`64 px` default, adjustable `32 px..128 px`), lazy PNG thumbnails for **Images**, **PDF Page 1 (`pdftoppm`)**, and **Video Frames (`ffmpeg`)**, plus Dolphin-style type and live folder item-count subtitles (`3 items` / `8.0 KiB`).
   - **Compact List (`Ctrl+2`)**: Multi-column horizontal `gtk4::GridView` optimized for dense directory scanning.
-- **Sorting**: Sort by Name, Size, Type, or Modified Date in Ascending or Descending order, with optional Folders-First grouping.
-- **Selection**: Single click or double click activation, multi-selection, Select All (`Ctrl+A`), and Invert Selection (`Ctrl+Shift+I`).
+  - **Details List (`Ctrl+3`)**: Resizable `gtk4::ColumnView` displaying full-color Icon, Name (with symlink emblem and broken-link indicator), Size / Folder Item Count, Type, Modified timestamp, and Unix `rwx` Permissions.
+- **Center-Docked Multi-Tab Workspace**: Tabs sit directly above the center file canvas so the Left Places Sidebar and Right Information Panel extend cleanly from top to bottom. Supports Open (`Ctrl+T`), Close (`Ctrl+W`), Duplicate, Cycle (`Ctrl+Tab`), Reopen Closed Tab (`Ctrl+Shift+T`), and WAL SQLite session restoration.
+- **Dolphin-Inspired Dual-Pane Split View (`F3`)**: Independent paths, selections, and back/forward stacks per pane, `Tab` focus switching, cross-pane drag-and-drop, and 1-click **Copy -> Split (`F5`)** / **Move -> Split (`F6`)**.
 
-## 2. Navigation, Multi-Tab & Dolphin-Style Split View
-- **Hybrid Location Capsule**: Clickable path breadcrumbs (`Home / Projects / ...`) that switch seamlessly to an editable path/URI entry via `Ctrl+L` or the edit button (`Escape` returns to breadcrumbs). Accepts absolute paths, `~/...`, relative paths, `file://`, `trash://`, and `recent://`.
-- **Multi-Tab Workspace**: Open (`Ctrl+T`), close (`Ctrl+W`), duplicate, reorder, cycle (`Ctrl+Tab` / `Ctrl+Shift+Tab`), reopen recently closed tabs (`Ctrl+Shift+T`), and persist open tabs + split panes across restarts.
-- **Dual-Pane Split View (`F3`)**: Two independent browsing panes within one window, each maintaining its own location, selection, and back/forward history. Switch pane focus with `Tab` or mouse click, drag-and-drop across panes, or transfer items directly with **Copy -> Split (`F5`)** and **Move -> Split (`F6`)**.
+## 2. Media, Document & `xattr` Metadata Backends
+- **Information & Preview Panel (`F11`)**:
+  - **Images**: Pixel dimensions (`width x height`) + cached PNG preview.
+  - **PDF Documents**: PDF header version + page estimate + **rendered Page 1 visual preview** via `pdftoppm` (`poppler`).
+  - **Video & Audio**: Stream codec, pixel resolution, and exact duration via `ffprobe` (with WAV PCM header fallback) + **extracted video frame preview** via `ffmpeg`.
+  - **Text & Source Code**: Bounded UTF-8 monospace preview (`max_preview_text_kib`).
+  - **Archives**: Member manifest preview without extracting to disk.
+- **Freedesktop & Dolphin-Compatible `xattr` + SQLite Metadata**:
+  - Interactive **5-Star Rating** (`user.baloo.rating`), **Tags** (`user.xdg.tags`), and **Comment** (`user.xdg.comment`) written to Linux extended attributes and mirrored to WAL SQLite so annotations also work on FAT32/tmpfs/GVFS mounts.
 
-## 3. Safe File Operations & Transfer Queue
-- **Complete File Operations**: Copy, Cut/Move, Paste, Rename (`F2`), Bulk Rename (`F2` with 2+ items: `#` counter pattern or Find & Replace with live preview), Duplicate, New Folder (`Ctrl+Shift+N`), New Empty File, Symbolic Link creation, Open With + default MIME association, Copy Path, Copy URI, and interactive Unix `rwx` Permissions editor (`Alt+Enter`).
-- **Safe Deletion & Freedesktop Trash**: `Delete` moves items to XDG Trash with `.trashinfo` metadata so items can be restored to their original paths in one click. `Shift+Delete` requests explicit confirmation and performs recursive permanent deletion without following directory symlinks.
-- **Background Transfer Queue**: Asynchronous streaming file copy/move/trash/delete jobs with live progress bars, item counters, honest throughput/ETA metrics, cancellation, retry for failed/cancelled jobs, and SQLite operation history.
+## 3. Multi-Backend Asynchronous Search (`Ctrl+F`)
+- **Three Search Backends**:
+  1. Symlink-loop-immune native **Filesystem Walk** (`(st_dev, st_ino)` tracking).
+  2. On-demand **SQLite Search Index Cache** (`search_index` table, zero permanent background daemon).
+  3. Optional external **`plocate` / `locate`** CLI index backend when installed.
+- **Rich Filters**: Filename substring, **File Content Grep (`Contains text...`)**, **Tag filter**, file extension, category, byte size, modification age, and hidden-file visibility, plus 1-click **Reveal in Folder**.
 
-## 4. Async Search, Preview, Archives & Desktop Integration
-- **Asynchronous Search (`Ctrl+F`)**: Non-blocking search across Current Folder, Recursive Subfolders, Home, or a Custom Path, filterable by filename substring, file extension, item category, minimum size, modification age, and hidden-file visibility, with symlink-cycle protection and 1-click **Reveal in Parent Folder**.
-- **Information & Preview Panel (`F11`)**: Displays metadata (MIME, exact byte size, timestamps, owner:group, octal + `rwx` permissions, symlink target, Trash origin) alongside bounded previews for images (with pixel dimensions), text/source code (up to configured KiB cap), archives (entry manifest), PDFs (header version + page estimate), and audio/video metadata.
-- **Hardened Archive Support**: Create, inspect, and extract `.zip`, `.tar`, `.tar.gz`, and `.tar.xz` archives (plus `.7z` extraction/inspection when `7z` is installed), protected against Zip-Slip and symlink traversal attacks.
-- **Places, Devices & Terminal**: XDG user folders, drag-and-drop user Bookmarks with rename/reorder, GIO removable/mounted drives with Mount/Unmount/Eject controls, and shell-free **Open in Terminal (`F4`)**.
+## 4. Storage Partitions, GVFS Remote Network & Hardened Archives
+- **Places, Remote, Recent & Devices Sidebar (`F9`)**:
+  - Full-color XDG Places (`Home`, `Desktop`, `Documents`, `Downloads`, `Music`, `Pictures`, `Videos`, `Projects`, `Trash`).
+  - **Remote Network (`network://`)**: Mounts and browses `sftp://`, `smb://`, `ftp://`, `ftps://`, `dav://`, and `davs://` shares via `gio mount` / GVFS.
+  - **Recent Files (`recent-files://`) & Recent Locations (`recent://`)**: Parses system-wide Freedesktop `~/.local/share/recently-used.xbel` merged with app SQLite history.
+  - **Devices with Disk Capacity Bars**: Enumerates `/proc/mounts` block partitions (`root`, `boot`, `efi`, external USB/NVMe) + GIO/UDisks2 removable drives (`udisksctl` + `gio mount`) with live Cobalt usage progress bars.
+- **Hardened Multi-Format Archives**: Create, inspect, and extract `.zip`, `.tar`, `.tar.gz`, `.tar.zst` (Zstandard), `.tar.xz`, and `.7z` asynchronously via the background Transfer Queue with strict Zip-Slip/Tar-Slip traversal protection.

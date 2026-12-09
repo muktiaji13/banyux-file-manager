@@ -59,6 +59,22 @@ impl EntryCategory {
             Self::RegularFile => "text-x-generic-symbolic",
         }
     }
+
+    pub fn themed_icon_name(self) -> &'static str {
+        match self {
+            Self::Directory => "folder",
+            Self::BrokenSymlink => "dialog-warning",
+            Self::Image => "image-x-generic",
+            Self::TextCode => "text-x-generic",
+            Self::Pdf => "application-pdf",
+            Self::Audio => "audio-x-generic",
+            Self::Video => "video-x-generic",
+            Self::Archive => "package-x-generic",
+            Self::Executable => "application-x-executable",
+            Self::SpecialDevice => "drive-harddisk",
+            Self::RegularFile => "text-x-generic",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +84,9 @@ pub struct FileEntry {
     pub category: EntryCategory,
     pub mime_type: String,
     pub size_bytes: u64,
+    pub folder_item_count: Option<usize>,
     pub modified_epoch: i64,
+    pub accessed_epoch: i64,
     pub created_epoch: Option<i64>,
     pub mode_raw: u32,
     pub permissions_rwx: String,
@@ -262,6 +280,9 @@ pub fn classify_mime_and_category(
     if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
         return ("application/x-xz".to_string(), EntryCategory::Archive);
     }
+    if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        return ("application/zstd".to_string(), EntryCategory::Archive);
+    }
     if matches!(ext, "zip" | "tar" | "7z" | "rar") {
         let ar_mime = match ext {
             "zip" => "application/zip",
@@ -403,6 +424,7 @@ pub fn inspect_path(path: &Path, include_owner_names: bool) -> FilesResult<FileE
     let mode_raw = effective_meta.mode();
     let permissions_rwx = format_mode_rwx(mode_raw, is_dir, is_symlink);
     let modified_epoch = effective_meta.mtime();
+    let accessed_epoch = effective_meta.atime();
     let created_epoch = effective_meta
         .created()
         .ok()
@@ -428,7 +450,9 @@ pub fn inspect_path(path: &Path, include_owner_names: bool) -> FilesResult<FileE
         category,
         mime_type,
         size_bytes,
+        folder_item_count: None,
         modified_epoch,
+        accessed_epoch,
         created_epoch,
         mode_raw,
         permissions_rwx,
@@ -525,6 +549,14 @@ pub fn read_directory(
         entries.push(entry);
     }
 
+    if entries.len() <= 400 {
+        for entry in &mut entries {
+            if entry.is_dir {
+                entry.folder_item_count = count_dir_items_fast(&entry.path, show_hidden);
+            }
+        }
+    }
+
     sort_entries(&mut entries, sort_key, sort_order, folders_first);
     let disk_space = query_disk_space(dir_path);
 
@@ -535,4 +567,19 @@ pub fn read_directory(
         hidden_omitted,
         disk_space,
     })
+}
+
+pub fn count_dir_items_fast(dir_path: &Path, show_hidden: bool) -> Option<usize> {
+    let rd = fs::read_dir(dir_path).ok()?;
+    let mut count = 0usize;
+    for item in rd.take(2_000).flatten() {
+        if !show_hidden {
+            let name = item.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+        }
+        count += 1;
+    }
+    Some(count)
 }

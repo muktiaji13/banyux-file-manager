@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 //
-// Main BANYUX File Manager Window: Dolphin-inspired dual-pane split view,
-// multi-tab workspace, hybrid breadcrumb/path bar, configurable Places & Devices
-// sidebar, async filtered search, transfer queue monitor, and keyboard workflow.
+// Main BANYUX File Manager Window:
+// - Ergonomic 2-tier top chrome with 1-click [Icons | Compact | Details] switcher
+// - Center-docked Tab Strip directly above the file canvas (Dolphin-style layout)
+// - Rich Sidebar with full-color Places, Remote Network (GVFS), Freedesktop Recent Files
+//   (`recently-used.xbel`), Bookmarks, and Devices with live Cobalt disk capacity bars
+// - Multi-backend Async Search (Filename, Content grep, Tag filter, SQLite/plocate Index)
+// - Dual-Pane Split View (`F3`) and Right Information/Preview + `xattr` Metadata Panel.
 
 use crate::dialogs::{
     show_bulk_rename_dialog, show_confirm_permanent_delete_dialog, show_create_archive_dialog,
@@ -13,12 +17,12 @@ use crate::dialogs::{
 use crate::pane_view::{FilePaneView, PaneCallbacks, PaneContextAction};
 use crate::panels::{build_transfer_queue_popover, clear_box, InfoPreviewPanel};
 use crate::theme::apply_theme;
-use files_core::archive::extract_archive;
 use files_core::config::{FolderOpenBehavior, SortKey, SortOrder, ViewMode};
 use files_core::desktop::{
-    discover_standard_places, eject_device_by_name_or_uuid, execute_custom_action,
-    list_mounted_and_removable_devices, mount_unmounted_volume, open_directory_in_terminal,
-    open_path_with_default_app, unmount_device_by_path,
+    connect_remote_gvfs_uri, discover_standard_places, eject_device_by_name_or_uuid,
+    execute_custom_action, list_active_gvfs_mounts, list_mounted_and_removable_devices,
+    mount_unmounted_volume, open_directory_in_terminal, open_path_with_default_app,
+    parse_freedesktop_recently_used_xbel, unmount_device_by_path,
 };
 use files_core::fs_listing::{
     format_bytes, inspect_path, query_disk_space, read_directory, sort_entries, FileEntry,
@@ -31,7 +35,8 @@ use files_core::ops::{
     CollisionPolicy,
 };
 use files_core::search::{
-    reveal_parent_directory, spawn_search, SearchHandle, SearchQuery, SearchScope, SearchTypeFilter,
+    rebuild_search_index_for_directory, reveal_parent_directory, spawn_search, SearchHandle,
+    SearchQuery, SearchScope, SearchTypeFilter,
 };
 use files_core::transfer::{TransferOpKind, TransferRequest};
 use files_core::trash::{
@@ -43,13 +48,15 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, DropDown, DropTarget, Entry,
-    EventControllerKey, GestureClick, HeaderBar, Image, Label, Orientation, Paned, PolicyType,
-    Popover, ProgressBar, ScrolledWindow, Separator, Stack,
+    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DropDown, DropTarget,
+    Entry, EventControllerKey, GestureClick, HeaderBar, Image, Label, Orientation, Paned,
+    PolicyType, Popover, ProgressBar, ScrolledWindow, Separator, Stack,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,38 +86,42 @@ struct WindowState {
     sort_order: Cell<SortOrder>,
     clipboard: RefCell<InternalClipboard>,
 
-    // Top chrome & bars
-    tab_list_box: GtkBox,
+    // Top chrome & navigation bar
     toolbar_box: GtkBox,
     btn_back: Button,
     btn_forward: Button,
     btn_up: Button,
+    seg_icons_btn: Button,
+    seg_compact_btn: Button,
+    seg_details_btn: Button,
     btn_split: Button,
-    btn_hidden: Button,
-    btn_info: Button,
     btn_transfers: Button,
+    btn_menu: Button,
+    menu_popover: RefCell<Option<Popover>>,
     split_ops_box: GtkBox,
     location_stack: Stack,
     crumbs_box: GtkBox,
     location_entry: Entry,
-    view_mode_dd: DropDown,
-    sort_key_dd: DropDown,
-    sort_order_btn: Button,
-    syncing_controls: Cell<bool>,
 
-    // Search bar
+    // Center-docked Tab Strip & Search bar
+    tab_list_box: GtkBox,
     search_bar: GtkBox,
     search_entry: Entry,
+    search_content_entry: Entry,
+    search_tag_entry: Entry,
     search_ext_entry: Entry,
     search_scope_dd: DropDown,
     search_type_dd: DropDown,
     search_size_dd: DropDown,
     search_date_dd: DropDown,
+    search_index_cb: CheckButton,
     active_search: RefCell<Option<SearchHandle>>,
 
-    // Main workspace
+    // Main 3-column workspace
     sidebar_scroll: ScrolledWindow,
     places_box: GtkBox,
+    remote_box: GtkBox,
+    recent_box: GtkBox,
     bookmarks_box: GtkBox,
     devices_box: GtkBox,
     sidebar_context_pop: RefCell<Option<Popover>>,
@@ -119,7 +130,7 @@ struct WindowState {
     secondary_pane: RefCell<Option<FilePaneView>>,
     info_panel: InfoPreviewPanel,
 
-    // Live directory monitors (cancelled cleanly on navigation)
+    // Live directory monitors
     primary_monitor: RefCell<Option<gio::FileMonitor>>,
     secondary_monitor: RefCell<Option<gio::FileMonitor>>,
     monitor_debounce_armed: Cell<bool>,
@@ -172,12 +183,12 @@ impl BanyuxFilesWindow {
             .application(app)
             .title("BANYUX File Manager")
             .default_width(1280)
-            .default_height(740)
+            .default_height(750)
             .build();
         window.set_size_request(920, 560);
         window.add_css_class("bx-files-window");
 
-        // HeaderBar
+        // Tier 1: Slim Executive HeaderBar
         let header = HeaderBar::new();
         header.add_css_class("bx-headerbar");
         header.set_show_title_buttons(true);
@@ -190,31 +201,23 @@ impl BanyuxFilesWindow {
         btn_sidebar_toggle.set_tooltip_text(Some("Toggle Places Sidebar (F9)"));
         header.pack_start(&btn_sidebar_toggle);
 
-        let btn_new_folder = Button::from_icon_name("folder-new-symbolic");
-        btn_new_folder.set_tooltip_text(Some("Create New Folder (Ctrl+Shift+N)"));
-        header.pack_start(&btn_new_folder);
-
-        let btn_settings = Button::from_icon_name("emblem-system-symbolic");
-        btn_settings.set_tooltip_text(Some("Settings"));
-        header.pack_end(&btn_settings);
+        let btn_menu = Button::from_icon_name("open-menu-symbolic");
+        btn_menu.set_tooltip_text(Some("Menu, Sorting & Settings"));
+        header.pack_end(&btn_menu);
 
         let btn_info = Button::from_icon_name("dialog-information-symbolic");
         btn_info.set_tooltip_text(Some("Toggle Information & Preview Panel (F11)"));
         header.pack_end(&btn_info);
 
-        let btn_hidden = Button::from_icon_name("view-reveal-symbolic");
-        btn_hidden.set_tooltip_text(Some("Toggle Hidden Dotfiles (Ctrl+H)"));
-        header.pack_end(&btn_hidden);
-
         let btn_transfers = Button::with_label("Transfers");
-        btn_transfers.set_tooltip_text(Some("Transfer Queue & Operation History"));
+        btn_transfers.set_tooltip_text(Some("Background Transfer Queue & Archive Jobs"));
         header.pack_end(&btn_transfers);
 
         let btn_search_toggle = Button::from_icon_name("system-search-symbolic");
-        btn_search_toggle.set_tooltip_text(Some("Search Files (Ctrl+F)"));
+        btn_search_toggle.set_tooltip_text(Some("Search Files & Content (Ctrl+F)"));
         header.pack_end(&btn_search_toggle);
 
-        let btn_split = Button::with_label("Split (F3)");
+        let btn_split = Button::with_label("Split");
         btn_split.set_tooltip_text(Some("Toggle Dual-Pane Split View (F3)"));
         header.pack_end(&btn_split);
 
@@ -222,29 +225,7 @@ impl BanyuxFilesWindow {
 
         let root_vbox = GtkBox::new(Orientation::Vertical, 0);
 
-        // Tab Strip
-        let tab_strip = GtkBox::new(Orientation::Horizontal, 6);
-        tab_strip.add_css_class("bx-tab-strip");
-
-        let tab_scroller = ScrolledWindow::new();
-        tab_scroller.set_hexpand(true);
-        tab_scroller.set_policy(PolicyType::Automatic, PolicyType::Never);
-        let tab_list_box = GtkBox::new(Orientation::Horizontal, 4);
-        tab_scroller.set_child(Some(&tab_list_box));
-        tab_strip.append(&tab_scroller);
-
-        let btn_new_tab = Button::from_icon_name("list-add-symbolic");
-        btn_new_tab.set_tooltip_text(Some("New Tab (Ctrl+T)"));
-        let btn_dup_tab = Button::from_icon_name("tab-new-symbolic");
-        btn_dup_tab.set_tooltip_text(Some("Duplicate Current Tab"));
-        let btn_reopen_tab = Button::from_icon_name("edit-undo-symbolic");
-        btn_reopen_tab.set_tooltip_text(Some("Reopen Closed Tab (Ctrl+Shift+T)"));
-        tab_strip.append(&btn_new_tab);
-        tab_strip.append(&btn_dup_tab);
-        tab_strip.append(&btn_reopen_tab);
-        root_vbox.append(&tab_strip);
-
-        // Navigation & Location Toolbar
+        // Tier 2: Single Unified Navigation, View Switcher & Breadcrumb Bar
         let toolbar_box = GtkBox::new(Orientation::Horizontal, 6);
         toolbar_box.add_css_class("bx-toolbar");
         toolbar_box.set_visible(cfg.show_toolbar);
@@ -257,16 +238,30 @@ impl BanyuxFilesWindow {
         btn_up.set_tooltip_text(Some("Parent Folder (Alt+Up)"));
         let btn_reload = Button::from_icon_name("view-refresh-symbolic");
         btn_reload.set_tooltip_text(Some("Reload (Ctrl+R)"));
-        let btn_home = Button::from_icon_name("user-home-symbolic");
-        btn_home.set_tooltip_text(Some("Home Folder (Alt+Home)"));
 
         toolbar_box.append(&btn_back);
         toolbar_box.append(&btn_forward);
         toolbar_box.append(&btn_up);
         toolbar_box.append(&btn_reload);
-        toolbar_box.append(&btn_home);
 
-        // Hybrid Breadcrumb + Editable Location Bar
+        // 1-Click Segmented View Mode Switcher [Icons | Compact | Details]
+        let seg_box = GtkBox::new(Orientation::Horizontal, 1);
+        seg_box.add_css_class("bx-segmented");
+        let seg_icons_btn = Button::with_label("Icons");
+        seg_icons_btn.add_css_class("bx-seg-btn");
+        seg_icons_btn.set_tooltip_text(Some("Icon Grid View (Ctrl+1)"));
+        let seg_compact_btn = Button::with_label("Compact");
+        seg_compact_btn.add_css_class("bx-seg-btn");
+        seg_compact_btn.set_tooltip_text(Some("Compact List View (Ctrl+2)"));
+        let seg_details_btn = Button::with_label("Details");
+        seg_details_btn.add_css_class("bx-seg-btn");
+        seg_details_btn.set_tooltip_text(Some("Detailed Table View (Ctrl+3)"));
+        seg_box.append(&seg_icons_btn);
+        seg_box.append(&seg_compact_btn);
+        seg_box.append(&seg_details_btn);
+        toolbar_box.append(&seg_box);
+
+        // Hybrid Breadcrumb + Editable Location Capsule
         let loc_capsule = GtkBox::new(Orientation::Horizontal, 4);
         loc_capsule.add_css_class("bx-location-capsule");
         loc_capsule.set_hexpand(true);
@@ -283,7 +278,7 @@ impl BanyuxFilesWindow {
         let location_entry = Entry::new();
         location_entry.set_hexpand(true);
         location_entry.set_placeholder_text(Some(
-            "Enter path, ~/folder, file://, trash://, or recent://",
+            "Enter path, ~/folder, file://, trash://, recent-files://, or network://",
         ));
 
         location_stack.add_named(&crumbs_scroll, Some("crumbs"));
@@ -292,11 +287,12 @@ impl BanyuxFilesWindow {
         loc_capsule.append(&location_stack);
 
         let btn_edit_path = Button::from_icon_name("document-edit-symbolic");
+        btn_edit_path.add_css_class("bx-tab-btn");
         btn_edit_path.set_tooltip_text(Some("Edit Location Path (Ctrl+L)"));
         loc_capsule.append(&btn_edit_path);
         toolbar_box.append(&loc_capsule);
 
-        // Split-Pane Quick Transfer Controls
+        // Contextual Split-Pane Quick Transfer Controls
         let split_ops_box = GtkBox::new(Orientation::Horizontal, 4);
         split_ops_box.set_visible(false);
         let btn_copy_split = Button::with_label("Copy -> Split");
@@ -307,54 +303,133 @@ impl BanyuxFilesWindow {
         split_ops_box.append(&btn_move_split);
         toolbar_box.append(&split_ops_box);
 
-        // View Mode & Sort Controls
-        let view_mode_dd = DropDown::from_strings(&["Details", "Icons", "Compact"]);
-        view_mode_dd.set_tooltip_text(Some(
-            "View Mode (Ctrl+1 Icons, Ctrl+2 Compact, Ctrl+3 Details)",
-        ));
-        view_mode_dd.set_selected(match cfg.default_view_mode {
-            ViewMode::Details => 0,
-            ViewMode::Icons => 1,
-            ViewMode::Compact => 2,
-        });
-
-        let sort_key_dd =
-            DropDown::from_strings(&["Sort: Name", "Sort: Size", "Sort: Type", "Sort: Modified"]);
-        sort_key_dd.set_selected(match cfg.default_sort_key {
-            SortKey::Name => 0,
-            SortKey::Size => 1,
-            SortKey::Type => 2,
-            SortKey::Modified => 3,
-        });
-
-        let sort_order_btn = Button::with_label(match cfg.default_sort_order {
-            SortOrder::Ascending => "Asc",
-            SortOrder::Descending => "Desc",
-        });
-        sort_order_btn.set_tooltip_text(Some("Toggle Ascending / Descending Sort Order"));
-
+        let btn_new_folder = Button::from_icon_name("folder-new-symbolic");
+        btn_new_folder.set_tooltip_text(Some("Create New Folder (Ctrl+Shift+N)"));
         let btn_terminal = Button::from_icon_name("utilities-terminal-symbolic");
         btn_terminal.set_tooltip_text(Some("Open Current Folder in Terminal (F4)"));
-
-        toolbar_box.append(&view_mode_dd);
-        toolbar_box.append(&sort_key_dd);
-        toolbar_box.append(&sort_order_btn);
+        toolbar_box.append(&btn_new_folder);
         toolbar_box.append(&btn_terminal);
+
         root_vbox.append(&toolbar_box);
 
-        // Collapsible Async Search Bar
-        let search_bar = GtkBox::new(Orientation::Horizontal, 6);
+        // Main 3-Column Workspace: [Sidebar] | [Center Tabs + Search + File Panes] | [Info & Preview]
+        let workspace_row = GtkBox::new(Orientation::Horizontal, 0);
+        workspace_row.set_hexpand(true);
+        workspace_row.set_vexpand(true);
+
+        // Left Sidebar (`194px` Dolphin-proportioned width)
+        let sidebar_scroll = ScrolledWindow::new();
+        sidebar_scroll.set_width_request(194);
+        sidebar_scroll.set_vexpand(true);
+        sidebar_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+        sidebar_scroll.set_visible(cfg.show_sidebar);
+
+        let sidebar_vbox = GtkBox::new(Orientation::Vertical, 3);
+        sidebar_vbox.add_css_class("bx-sidebar");
+
+        let places_title = Label::new(Some("Places"));
+        places_title.add_css_class("bx-section-title");
+        places_title.set_xalign(0.0);
+        let places_box = GtkBox::new(Orientation::Vertical, 1);
+
+        let remote_title = Label::new(Some("Remote"));
+        remote_title.add_css_class("bx-section-title");
+        remote_title.set_xalign(0.0);
+        let remote_box = GtkBox::new(Orientation::Vertical, 1);
+
+        let recent_title = Label::new(Some("Recent"));
+        recent_title.add_css_class("bx-section-title");
+        recent_title.set_xalign(0.0);
+        let recent_box = GtkBox::new(Orientation::Vertical, 1);
+
+        let bm_hdr = GtkBox::new(Orientation::Horizontal, 4);
+        let bm_title = Label::new(Some("Bookmarks"));
+        bm_title.add_css_class("bx-section-title");
+        bm_title.set_xalign(0.0);
+        bm_title.set_hexpand(true);
+        let btn_add_bookmark = Button::from_icon_name("list-add-symbolic");
+        btn_add_bookmark.add_css_class("bx-tab-btn");
+        btn_add_bookmark.set_tooltip_text(Some("Bookmark Current Folder (or drag folder here)"));
+        bm_hdr.append(&bm_title);
+        bm_hdr.append(&btn_add_bookmark);
+        let bookmarks_box = GtkBox::new(Orientation::Vertical, 1);
+
+        let dev_title = Label::new(Some("Devices"));
+        dev_title.add_css_class("bx-section-title");
+        dev_title.set_xalign(0.0);
+        let devices_box = GtkBox::new(Orientation::Vertical, 3);
+
+        sidebar_vbox.append(&places_title);
+        sidebar_vbox.append(&places_box);
+        sidebar_vbox.append(&remote_title);
+        sidebar_vbox.append(&remote_box);
+        sidebar_vbox.append(&recent_title);
+        sidebar_vbox.append(&recent_box);
+        sidebar_vbox.append(&bm_hdr);
+        sidebar_vbox.append(&bookmarks_box);
+        sidebar_vbox.append(&dev_title);
+        sidebar_vbox.append(&devices_box);
+        sidebar_scroll.set_child(Some(&sidebar_vbox));
+        workspace_row.append(&sidebar_scroll);
+
+        // Center Column: Docked Tab Strip + Collapsible Search Bar + Dual-Pane File Canvas
+        let center_vbox = GtkBox::new(Orientation::Vertical, 0);
+        center_vbox.set_hexpand(true);
+        center_vbox.set_vexpand(true);
+
+        let tab_strip = GtkBox::new(Orientation::Horizontal, 4);
+        tab_strip.add_css_class("bx-tab-strip");
+
+        let tab_scroller = ScrolledWindow::new();
+        tab_scroller.set_hexpand(true);
+        tab_scroller.set_policy(PolicyType::Automatic, PolicyType::Never);
+        let tab_list_box = GtkBox::new(Orientation::Horizontal, 4);
+        tab_scroller.set_child(Some(&tab_list_box));
+        tab_strip.append(&tab_scroller);
+
+        let btn_reopen_tab = Button::from_icon_name("edit-undo-symbolic");
+        btn_reopen_tab.add_css_class("bx-tab-btn");
+        btn_reopen_tab.set_tooltip_text(Some("Reopen Closed Tab (Ctrl+Shift+T)"));
+        tab_strip.append(&btn_reopen_tab);
+        center_vbox.append(&tab_strip);
+
+        // Multi-Backend Collapsible Async Search Bar (2 compact rows inside center workspace)
+        let search_bar = GtkBox::new(Orientation::Vertical, 5);
         search_bar.add_css_class("bx-search-bar");
         search_bar.set_visible(false);
 
+        let s_row1 = GtkBox::new(Orientation::Horizontal, 6);
         let search_entry = Entry::new();
         search_entry.set_hexpand(true);
-        search_entry.set_placeholder_text(Some("Search filename..."));
+        search_entry.set_placeholder_text(Some("Filename contains..."));
+
+        let search_content_entry = Entry::new();
+        search_content_entry.set_width_chars(16);
+        search_content_entry.set_placeholder_text(Some("Contains text..."));
+
+        let search_tag_entry = Entry::new();
+        search_tag_entry.set_width_chars(10);
+        search_tag_entry.set_placeholder_text(Some("Tag"));
 
         let search_ext_entry = Entry::new();
-        search_ext_entry.set_width_chars(7);
+        search_ext_entry.set_width_chars(6);
         search_ext_entry.set_placeholder_text(Some("ext"));
 
+        let btn_run_search = Button::with_label("Search");
+        btn_run_search.add_css_class("bx-primary-btn");
+        let btn_stop_search = Button::with_label("Stop");
+        btn_stop_search.add_css_class("bx-danger-btn");
+        let btn_close_search = Button::from_icon_name("window-close-symbolic");
+
+        s_row1.append(&search_entry);
+        s_row1.append(&search_content_entry);
+        s_row1.append(&search_tag_entry);
+        s_row1.append(&search_ext_entry);
+        s_row1.append(&btn_run_search);
+        s_row1.append(&btn_stop_search);
+        s_row1.append(&btn_close_search);
+
+        let s_row2 = GtkBox::new(Orientation::Horizontal, 6);
         let search_scope_dd =
             DropDown::from_strings(&["Recursive", "Current Folder", "Home", "Custom Path..."]);
         search_scope_dd.set_selected(0);
@@ -385,78 +460,29 @@ impl BanyuxFilesWindow {
             DropDown::from_strings(&["Any Date", "Last 24h", "Last 7 Days", "Last 30 Days"]);
         search_date_dd.set_selected(0);
 
-        let btn_run_search = Button::with_label("Search");
-        btn_run_search.add_css_class("bx-primary-btn");
-        let btn_stop_search = Button::with_label("Stop");
-        btn_stop_search.add_css_class("bx-danger-btn");
-        let btn_close_search = Button::from_icon_name("window-close-symbolic");
+        let search_index_cb = CheckButton::with_label("Fast SQLite/Locate Index");
+        search_index_cb.set_active(cfg.enable_search_index);
 
-        search_bar.append(&search_entry);
-        search_bar.append(&search_ext_entry);
-        search_bar.append(&search_scope_dd);
-        search_bar.append(&search_type_dd);
-        search_bar.append(&search_size_dd);
-        search_bar.append(&search_date_dd);
-        search_bar.append(&btn_run_search);
-        search_bar.append(&btn_stop_search);
-        search_bar.append(&btn_close_search);
-        root_vbox.append(&search_bar);
+        s_row2.append(&search_scope_dd);
+        s_row2.append(&search_type_dd);
+        s_row2.append(&search_size_dd);
+        s_row2.append(&search_date_dd);
+        s_row2.append(&search_index_cb);
 
-        // Main Workspace Row: [Sidebar] | [Dual-Pane Split Paned] | [Info & Preview Panel]
-        let workspace_row = GtkBox::new(Orientation::Horizontal, 0);
-        workspace_row.set_hexpand(true);
-        workspace_row.set_vexpand(true);
+        search_bar.append(&s_row1);
+        search_bar.append(&s_row2);
+        center_vbox.append(&search_bar);
 
-        // Sidebar
-        let sidebar_scroll = ScrolledWindow::new();
-        sidebar_scroll.set_width_request(205);
-        sidebar_scroll.set_vexpand(true);
-        sidebar_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
-        sidebar_scroll.set_visible(cfg.show_sidebar);
-
-        let sidebar_vbox = GtkBox::new(Orientation::Vertical, 4);
-        sidebar_vbox.add_css_class("bx-sidebar");
-
-        let places_title = Label::new(Some("PLACES"));
-        places_title.add_css_class("bx-section-title");
-        places_title.set_xalign(0.0);
-        let places_box = GtkBox::new(Orientation::Vertical, 2);
-
-        let bm_hdr = GtkBox::new(Orientation::Horizontal, 4);
-        let bm_title = Label::new(Some("BOOKMARKS"));
-        bm_title.add_css_class("bx-section-title");
-        bm_title.set_xalign(0.0);
-        bm_title.set_hexpand(true);
-        let btn_add_bookmark = Button::from_icon_name("list-add-symbolic");
-        btn_add_bookmark.set_tooltip_text(Some("Bookmark Current Folder (or drag a folder here)"));
-        bm_hdr.append(&bm_title);
-        bm_hdr.append(&btn_add_bookmark);
-        let bookmarks_box = GtkBox::new(Orientation::Vertical, 2);
-
-        let dev_title = Label::new(Some("DEVICES"));
-        dev_title.add_css_class("bx-section-title");
-        dev_title.set_xalign(0.0);
-        let devices_box = GtkBox::new(Orientation::Vertical, 2);
-
-        sidebar_vbox.append(&places_title);
-        sidebar_vbox.append(&places_box);
-        sidebar_vbox.append(&Separator::new(Orientation::Horizontal));
-        sidebar_vbox.append(&bm_hdr);
-        sidebar_vbox.append(&bookmarks_box);
-        sidebar_vbox.append(&Separator::new(Orientation::Horizontal));
-        sidebar_vbox.append(&dev_title);
-        sidebar_vbox.append(&devices_box);
-        sidebar_scroll.set_child(Some(&sidebar_vbox));
-        workspace_row.append(&sidebar_scroll);
-
-        // Center Dual-Pane Split Workspace
+        // Dual-Pane File Canvas
         let split_paned = Paned::new(Orientation::Horizontal);
         split_paned.set_hexpand(true);
         split_paned.set_vexpand(true);
         split_paned.set_wide_handle(true);
-        workspace_row.append(&split_paned);
+        center_vbox.append(&split_paned);
 
-        // Right Information & Preview Panel
+        workspace_row.append(&center_vbox);
+
+        // Right Column: Information & Preview + Metadata Panel
         let info_panel = InfoPreviewPanel::new();
         info_panel.root.set_visible(cfg.show_info_panel);
         workspace_row.append(&info_panel.root);
@@ -474,13 +500,14 @@ impl BanyuxFilesWindow {
         status_bar.append(&status_lbl);
 
         let zoom_out_btn = Button::with_label("-");
-        zoom_out_btn.set_tooltip_text(Some("Decrease Grid Icon Size"));
+        zoom_out_btn.set_tooltip_text(Some("Decrease Icon Size"));
         let zoom_in_btn = Button::with_label("+");
-        zoom_in_btn.set_tooltip_text(Some("Increase Grid Icon Size"));
+        zoom_in_btn.set_tooltip_text(Some("Increase Icon Size"));
         status_bar.append(&zoom_out_btn);
         status_bar.append(&zoom_in_btn);
 
         let disk_bar = ProgressBar::new();
+        disk_bar.add_css_class("bx-device-meter");
         disk_bar.set_width_request(110);
         disk_bar.set_valign(gtk4::Align::Center);
         let disk_lbl = Label::new(None);
@@ -499,33 +526,37 @@ impl BanyuxFilesWindow {
             sort_key: Cell::new(cfg.default_sort_key),
             sort_order: Cell::new(cfg.default_sort_order),
             clipboard: RefCell::new(InternalClipboard::default()),
-            tab_list_box,
             toolbar_box,
             btn_back,
             btn_forward,
             btn_up,
+            seg_icons_btn,
+            seg_compact_btn,
+            seg_details_btn,
             btn_split,
-            btn_hidden,
-            btn_info,
             btn_transfers,
+            btn_menu,
+            menu_popover: RefCell::new(None),
             split_ops_box,
             location_stack,
             crumbs_box,
             location_entry,
-            view_mode_dd,
-            sort_key_dd,
-            sort_order_btn,
-            syncing_controls: Cell::new(false),
+            tab_list_box,
             search_bar,
             search_entry,
+            search_content_entry,
+            search_tag_entry,
             search_ext_entry,
             search_scope_dd,
             search_type_dd,
             search_size_dd,
             search_date_dd,
+            search_index_cb,
             active_search: RefCell::new(None),
             sidebar_scroll,
             places_box,
+            remote_box,
+            recent_box,
             bookmarks_box,
             devices_box,
             sidebar_context_pop: RefCell::new(None),
@@ -546,16 +577,14 @@ impl BanyuxFilesWindow {
 
         let handle = Self { inner: state };
         handle.init_panes();
+        handle.set_view_mode(cfg.default_view_mode);
         handle.wire_chrome_controls(
             &btn_sidebar_toggle,
+            &btn_info,
             &btn_new_folder,
-            &btn_settings,
             &btn_search_toggle,
-            &btn_new_tab,
-            &btn_dup_tab,
             &btn_reopen_tab,
             &btn_reload,
-            &btn_home,
             &btn_edit_path,
             &btn_copy_split,
             &btn_move_split,
@@ -653,13 +682,16 @@ impl BanyuxFilesWindow {
         if let Some(s) = self.inner.secondary_pane.borrow().as_ref() {
             s.set_view_mode(mode);
         }
-        self.inner.syncing_controls.set(true);
-        self.inner.view_mode_dd.set_selected(match mode {
-            ViewMode::Details => 0,
-            ViewMode::Icons => 1,
-            ViewMode::Compact => 2,
-        });
-        self.inner.syncing_controls.set(false);
+        let set_seg = |btn: &Button, on: bool| {
+            if on {
+                btn.add_css_class("active-seg");
+            } else {
+                btn.remove_css_class("active-seg");
+            }
+        };
+        set_seg(&self.inner.seg_icons_btn, mode == ViewMode::Icons);
+        set_seg(&self.inner.seg_compact_btn, mode == ViewMode::Compact);
+        set_seg(&self.inner.seg_details_btn, mode == ViewMode::Details);
     }
 
     pub fn active_entry_count(&self) -> u32 {
@@ -690,8 +722,6 @@ impl BanyuxFilesWindow {
             if total == 0 {
                 return;
             }
-            // Prefer selecting the first regular file if present so inline file preview shines,
-            // falling back to index 0.
             p.select_only_index(0);
             for idx in 0..total {
                 p.select_only_index(idx);
@@ -753,7 +783,7 @@ impl BanyuxFilesWindow {
 
         self.inner.split_paned.set_start_child(Some(&pri.root));
         self.inner.split_paned.set_end_child(Some(&sec.root));
-        self.inner.split_paned.set_position(402);
+        self.inner.split_paned.set_position(415);
 
         *self.inner.primary_pane.borrow_mut() = Some(pri);
         *self.inner.secondary_pane.borrow_mut() = Some(sec);
@@ -766,6 +796,7 @@ impl BanyuxFilesWindow {
         let w_ctx = self.downgrade();
         let w_close = self.downgrade();
         let w_exit = self.downgrade();
+        let w_net = self.downgrade();
         let w_drop = self.downgrade();
         let w_clip = self.downgrade();
 
@@ -819,6 +850,11 @@ impl BanyuxFilesWindow {
                     win.refresh_active_pane();
                 }
             }),
+            on_connect_remote: Rc::new(move || {
+                if let Some(win) = Self::from_weak(&w_net) {
+                    win.prompt_connect_remote_server();
+                }
+            }),
             on_drop_paths: Rc::new(move |sources, dest_dir, is_move| {
                 if let Some(win) = Self::from_weak(&w_drop) {
                     let kind = if is_move {
@@ -841,14 +877,11 @@ impl BanyuxFilesWindow {
     fn wire_chrome_controls(
         &self,
         btn_sidebar_toggle: &Button,
+        btn_info: &Button,
         btn_new_folder: &Button,
-        btn_settings: &Button,
         btn_search_toggle: &Button,
-        btn_new_tab: &Button,
-        btn_dup_tab: &Button,
         btn_reopen_tab: &Button,
         btn_reload: &Button,
-        btn_home: &Button,
         btn_edit_path: &Button,
         btn_copy_split: &Button,
         btn_move_split: &Button,
@@ -860,7 +893,6 @@ impl BanyuxFilesWindow {
         zoom_out_btn: &Button,
         zoom_in_btn: &Button,
     ) {
-        // Sidebar toggle
         {
             let w = self.downgrade();
             btn_sidebar_toggle.connect_clicked(move |_| {
@@ -869,7 +901,14 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // New folder
+        {
+            let w = self.downgrade();
+            btn_info.connect_clicked(move |_| {
+                if let Some(win) = Self::from_weak(&w) {
+                    win.toggle_info_panel();
+                }
+            });
+        }
         {
             let w = self.downgrade();
             btn_new_folder.connect_clicked(move |_| {
@@ -878,39 +917,12 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // Settings
+        // Workspace Hamburger Menu (`≡`)
         {
             let w = self.downgrade();
-            btn_settings.connect_clicked(move |_| {
+            self.inner.btn_menu.connect_clicked(move |btn| {
                 if let Some(win) = Self::from_weak(&w) {
-                    let w_apply = win.downgrade();
-                    show_settings_window(
-                        &win.inner.window,
-                        win.inner.core.clone(),
-                        Rc::new(move || {
-                            if let Some(win2) = Self::from_weak(&w_apply) {
-                                win2.apply_updated_config();
-                            }
-                        }),
-                    );
-                }
-            });
-        }
-        // Info panel toggle
-        {
-            let w = self.downgrade();
-            self.inner.btn_info.connect_clicked(move |_| {
-                if let Some(win) = Self::from_weak(&w) {
-                    win.toggle_info_panel();
-                }
-            });
-        }
-        // Hidden files toggle
-        {
-            let w = self.downgrade();
-            self.inner.btn_hidden.connect_clicked(move |_| {
-                if let Some(win) = Self::from_weak(&w) {
-                    win.toggle_hidden_files();
+                    win.open_workspace_menu(btn);
                 }
             });
         }
@@ -934,7 +946,6 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // Search bar toggle
         {
             let w = self.downgrade();
             btn_search_toggle.connect_clicked(move |_| {
@@ -943,31 +954,11 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // Split View toggle
         {
             let w = self.downgrade();
             self.inner.btn_split.connect_clicked(move |_| {
                 if let Some(win) = Self::from_weak(&w) {
                     win.toggle_split_view();
-                }
-            });
-        }
-        // Tabs
-        {
-            let w = self.downgrade();
-            btn_new_tab.connect_clicked(move |_| {
-                if let Some(win) = Self::from_weak(&w) {
-                    win.new_tab(None);
-                }
-            });
-        }
-        {
-            let w = self.downgrade();
-            btn_dup_tab.connect_clicked(move |_| {
-                if let Some(win) = Self::from_weak(&w) {
-                    win.inner.tabs.borrow_mut().duplicate_current_tab();
-                    win.persist_session();
-                    win.refresh_all();
                 }
             });
         }
@@ -979,7 +970,32 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // Navigation buttons
+        // 1-Click Segmented View Switcher
+        {
+            let w = self.downgrade();
+            self.inner.seg_icons_btn.connect_clicked(move |_| {
+                if let Some(win) = Self::from_weak(&w) {
+                    win.set_view_mode(ViewMode::Icons);
+                }
+            });
+        }
+        {
+            let w = self.downgrade();
+            self.inner.seg_compact_btn.connect_clicked(move |_| {
+                if let Some(win) = Self::from_weak(&w) {
+                    win.set_view_mode(ViewMode::Compact);
+                }
+            });
+        }
+        {
+            let w = self.downgrade();
+            self.inner.seg_details_btn.connect_clicked(move |_| {
+                if let Some(win) = Self::from_weak(&w) {
+                    win.set_view_mode(ViewMode::Details);
+                }
+            });
+        }
+        // Navigation controls
         {
             let w = self.downgrade();
             self.inner.btn_back.connect_clicked(move |_| {
@@ -1013,15 +1029,6 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        {
-            let w = self.downgrade();
-            btn_home.connect_clicked(move |_| {
-                if let Some(win) = Self::from_weak(&w) {
-                    let home = win.inner.core.paths.home_dir.clone();
-                    win.navigate_to(VirtualLocation::Filesystem(home));
-                }
-            });
-        }
         // Editable Location Bar
         {
             let w = self.downgrade();
@@ -1036,6 +1043,17 @@ impl BanyuxFilesWindow {
             self.inner.location_entry.connect_activate(move |entry| {
                 if let Some(win) = Self::from_weak(&w) {
                     let raw = entry.text().to_string();
+                    if raw.starts_with("sftp://")
+                        || raw.starts_with("smb://")
+                        || raw.starts_with("ftp://")
+                        || raw.starts_with("ftps://")
+                        || raw.starts_with("dav://")
+                        || raw.starts_with("davs://")
+                    {
+                        win.inner.location_stack.set_visible_child_name("crumbs");
+                        win.mount_and_open_remote(&raw);
+                        return;
+                    }
                     let home = win.inner.core.paths.home_dir.clone();
                     let cur_base = win
                         .active_location()
@@ -1088,59 +1106,7 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // View mode & sort dropdowns
-        {
-            let w = self.downgrade();
-            self.inner.view_mode_dd.connect_selected_notify(move |dd| {
-                if let Some(win) = Self::from_weak(&w) {
-                    if win.inner.syncing_controls.get() {
-                        return;
-                    }
-                    let mode = match dd.selected() {
-                        1 => ViewMode::Icons,
-                        2 => ViewMode::Compact,
-                        _ => ViewMode::Details,
-                    };
-                    win.set_view_mode(mode);
-                }
-            });
-        }
-        {
-            let w = self.downgrade();
-            self.inner.sort_key_dd.connect_selected_notify(move |dd| {
-                if let Some(win) = Self::from_weak(&w) {
-                    if win.inner.syncing_controls.get() {
-                        return;
-                    }
-                    let key = match dd.selected() {
-                        1 => SortKey::Size,
-                        2 => SortKey::Type,
-                        3 => SortKey::Modified,
-                        _ => SortKey::Name,
-                    };
-                    win.inner.sort_key.set(key);
-                    win.refresh_all();
-                }
-            });
-        }
-        {
-            let w = self.downgrade();
-            self.inner.sort_order_btn.connect_clicked(move |btn| {
-                if let Some(win) = Self::from_weak(&w) {
-                    let next = match win.inner.sort_order.get() {
-                        SortOrder::Ascending => SortOrder::Descending,
-                        SortOrder::Descending => SortOrder::Ascending,
-                    };
-                    win.inner.sort_order.set(next);
-                    btn.set_label(match next {
-                        SortOrder::Ascending => "Asc",
-                        SortOrder::Descending => "Desc",
-                    });
-                    win.refresh_all();
-                }
-            });
-        }
-        // Open in Terminal button
+        // Open in Terminal
         {
             let w = self.downgrade();
             btn_terminal.connect_clicked(move |_| {
@@ -1158,9 +1124,14 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        {
+        for ent in [
+            &self.inner.search_entry,
+            &self.inner.search_content_entry,
+            &self.inner.search_tag_entry,
+            &self.inner.search_ext_entry,
+        ] {
             let w = self.downgrade();
-            self.inner.search_entry.connect_activate(move |_| {
+            ent.connect_activate(move |_| {
                 if let Some(win) = Self::from_weak(&w) {
                     win.start_async_search();
                 }
@@ -1184,7 +1155,7 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // Add bookmark button & drag-folder-into-bookmarks DropTarget
+        // Add bookmark & drag-folder-to-bookmark
         {
             let w = self.downgrade();
             btn_add_bookmark.connect_clicked(move |_| {
@@ -1234,7 +1205,6 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // Save session on window close
         {
             let w = self.downgrade();
             self.inner.window.connect_close_request(move |_| {
@@ -1245,6 +1215,223 @@ impl BanyuxFilesWindow {
                 glib::Propagation::Proceed
             });
         }
+    }
+
+    fn open_workspace_menu(&self, anchor: &Button) {
+        if let Some(prev) = self.inner.menu_popover.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
+        }
+        let pop = Popover::new();
+        pop.set_parent(anchor);
+
+        let vbox = GtkBox::new(Orientation::Vertical, 2);
+        vbox.set_margin_top(8);
+        vbox.set_margin_bottom(8);
+        vbox.set_margin_start(8);
+        vbox.set_margin_end(8);
+        vbox.set_width_request(240);
+
+        let add_menu_row = |icon: &str, text: &str, cb: Box<dyn Fn()>| {
+            let btn = build_sidebar_row_button(icon, text);
+            let p_c = pop.clone();
+            btn.connect_clicked(move |_| {
+                p_c.popdown();
+                cb();
+            });
+            vbox.append(&btn);
+        };
+
+        {
+            let w = self.downgrade();
+            add_menu_row(
+                "tab-new-symbolic",
+                "New Tab (Ctrl+T)",
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.new_tab(None);
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_menu_row(
+                "edit-copy-symbolic",
+                "Duplicate Current Tab",
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.inner.tabs.borrow_mut().duplicate_current_tab();
+                        win.persist_session();
+                        win.refresh_all();
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_menu_row(
+                "folder-new-symbolic",
+                "New Folder... (Ctrl+Shift+N)",
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.prompt_new_folder();
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_menu_row(
+                "document-new-symbolic",
+                "New Empty File...",
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.prompt_new_empty_file();
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_menu_row(
+                "network-server-symbolic",
+                "Connect to Remote Server...",
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.prompt_connect_remote_server();
+                    }
+                }),
+            );
+        }
+
+        vbox.append(&Separator::new(Orientation::Horizontal));
+
+        let sort_head = Label::new(Some("SORT BY"));
+        sort_head.add_css_class("bx-section-title");
+        sort_head.set_xalign(0.0);
+        vbox.append(&sort_head);
+
+        let cur_sk = self.inner.sort_key.get();
+        for (sk, label) in [
+            (SortKey::Name, "Sort by Name"),
+            (SortKey::Size, "Sort by Size"),
+            (SortKey::Type, "Sort by Type"),
+            (SortKey::Modified, "Sort by Modified Date"),
+        ] {
+            let icon = if cur_sk == sk {
+                "object-select-symbolic"
+            } else {
+                "view-sort-ascending-symbolic"
+            };
+            let w = self.downgrade();
+            add_menu_row(
+                icon,
+                label,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.inner.sort_key.set(sk);
+                        win.refresh_all();
+                    }
+                }),
+            );
+        }
+        {
+            let cur_ord = self.inner.sort_order.get();
+            let ord_txt = match cur_ord {
+                SortOrder::Ascending => "Direction: Ascending (Switch to Desc)",
+                SortOrder::Descending => "Direction: Descending (Switch to Asc)",
+            };
+            let w = self.downgrade();
+            add_menu_row(
+                "view-sort-descending-symbolic",
+                ord_txt,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        let next = match win.inner.sort_order.get() {
+                            SortOrder::Ascending => SortOrder::Descending,
+                            SortOrder::Descending => SortOrder::Ascending,
+                        };
+                        win.inner.sort_order.set(next);
+                        win.refresh_all();
+                    }
+                }),
+            );
+        }
+
+        vbox.append(&Separator::new(Orientation::Horizontal));
+
+        {
+            let showing_hidden = self.inner.core.config().show_hidden_files;
+            let txt = if showing_hidden {
+                "Hide Dotfiles (Ctrl+H)"
+            } else {
+                "Show Hidden Dotfiles (Ctrl+H)"
+            };
+            let w = self.downgrade();
+            add_menu_row(
+                "view-reveal-symbolic",
+                txt,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.toggle_hidden_files();
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_menu_row(
+                "system-search-symbolic",
+                "Build Search Index for Current Folder",
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        if let Some(dir) = win
+                            .active_location()
+                            .as_filesystem_path()
+                            .map(Path::to_path_buf)
+                        {
+                            let db = win.inner.core.db.clone();
+                            let w_msg = win.downgrade();
+                            std::thread::spawn(move || {
+                                let cancel = AtomicBool::new(false);
+                                let _ = rebuild_search_index_for_directory(&db, &dir, &cancel);
+                            });
+                            if let Some(w2) = Self::from_weak(&w_msg) {
+                                w2.inner.status_lbl.set_text(
+                                    "Indexing current folder into SQLite search cache...",
+                                );
+                            }
+                        }
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_menu_row(
+                "emblem-system-symbolic",
+                "Settings...",
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        let w_apply = win.downgrade();
+                        show_settings_window(
+                            &win.inner.window,
+                            win.inner.core.clone(),
+                            Rc::new(move || {
+                                if let Some(win2) = Self::from_weak(&w_apply) {
+                                    win2.apply_updated_config();
+                                }
+                            }),
+                        );
+                    }
+                }),
+            );
+        }
+
+        pop.set_child(Some(&vbox));
+        *self.inner.menu_popover.borrow_mut() = Some(pop.clone());
+        pop.popup();
     }
 
     fn wire_keyboard_shortcuts(&self) {
@@ -1262,7 +1449,6 @@ impl BanyuxFilesWindow {
                 .map(|fw| fw.is::<Entry>() || fw.parent().map(|p| p.is::<Entry>()).unwrap_or(false))
                 .unwrap_or(false);
 
-            // Global shortcuts valid even when an Entry has focus
             if ctrl && !shift && !alt {
                 match key {
                     gdk::Key::l | gdk::Key::L => {
@@ -1381,7 +1567,6 @@ impl BanyuxFilesWindow {
                 }
             }
 
-            // Function keys
             if !ctrl && !alt && !shift {
                 match key {
                     gdk::Key::F2 if !in_text_entry => {
@@ -1441,7 +1626,6 @@ impl BanyuxFilesWindow {
                 return glib::Propagation::Proceed;
             }
 
-            // Pane-focused shortcuts when not editing a text field
             if !ctrl && !alt && !shift && key == gdk::Key::Tab && win.is_split_active() {
                 win.switch_split_focus();
                 return glib::Propagation::Stop;
@@ -1608,8 +1792,43 @@ impl BanyuxFilesWindow {
         }
     }
 
+    fn prompt_connect_remote_server(&self) {
+        let w = self.downgrade();
+        show_text_prompt_dialog(
+            &self.inner.window,
+            "Connect to Remote Server (GVFS)",
+            "Enter remote URI (sftp://user@host/path, smb://server/share, ftp://host, davs://host):",
+            "sftp://",
+            "Connect",
+            move |uri| {
+                if let Some(win) = Self::from_weak(&w) {
+                    win.mount_and_open_remote(&uri);
+                }
+                Ok(())
+            },
+        );
+    }
+
+    fn mount_and_open_remote(&self, raw_uri: &str) {
+        match connect_remote_gvfs_uri(raw_uri) {
+            Ok(Some(local_gvfs_path)) => {
+                self.refresh_sidebar();
+                self.navigate_to(VirtualLocation::Filesystem(local_gvfs_path));
+            }
+            Ok(None) => {
+                self.refresh_sidebar();
+                self.navigate_to(VirtualLocation::Network);
+            }
+            Err(err) => {
+                show_message_dialog(&self.inner.window, "Remote Connection", &err.to_string());
+            }
+        }
+    }
+
     pub fn refresh_sidebar(&self) {
         clear_box(&self.inner.places_box);
+        clear_box(&self.inner.remote_box);
+        clear_box(&self.inner.recent_box);
         clear_box(&self.inner.bookmarks_box);
         clear_box(&self.inner.devices_box);
 
@@ -1623,155 +1842,215 @@ impl BanyuxFilesWindow {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.inner.core.paths.home_dir.join(".config"));
 
-        // 1. Standard XDG Places
+        // 1. Standard XDG Places (Full-color icons!)
         for place in discover_standard_places(&self.inner.core.paths.home_dir, &cfg_root) {
-            let row_btn = build_sidebar_row_button(&place.icon_name, &place.label);
-            if place.location == active_loc {
-                row_btn.add_css_class("active-place");
-            }
-            let loc_click = place.location.clone();
-            let w_click = self.downgrade();
-            row_btn.connect_clicked(move |_| {
-                if let Some(win) = Self::from_weak(&w_click) {
-                    if win.inner.core.config().folder_open_behavior == FolderOpenBehavior::NewTab {
-                        win.new_tab(Some(loc_click.clone()));
-                    } else {
-                        win.navigate_to(loc_click.clone());
-                    }
-                }
-            });
-
-            let rc = GestureClick::builder().button(3).build();
-            let loc_rc = place.location.clone();
-            let w_rc = self.downgrade();
-            let btn_anchor = row_btn.clone();
-            rc.connect_pressed(move |g, _, _, _| {
-                g.set_state(gtk4::EventSequenceState::Claimed);
-                if let Some(win) = Self::from_weak(&w_rc) {
-                    win.open_place_context_popover(&btn_anchor, loc_rc.clone(), None);
-                }
-            });
-            row_btn.add_controller(rc);
-            self.inner.places_box.append(&row_btn);
+            self.append_sidebar_nav_entry(
+                &self.inner.places_box,
+                &place.icon_name,
+                &place.label,
+                place.location,
+                &active_loc,
+                None,
+            );
         }
 
-        // 2. User Bookmarks
+        // 2. Remote Network (GVFS)
+        self.append_sidebar_nav_entry(
+            &self.inner.remote_box,
+            "folder-remote",
+            "Network",
+            VirtualLocation::Network,
+            &active_loc,
+            None,
+        );
+
+        // 3. Recent (Freedesktop `recently-used.xbel` Recent Files + Recent Locations)
+        self.append_sidebar_nav_entry(
+            &self.inner.recent_box,
+            "document-open-recent",
+            "Recent Files",
+            VirtualLocation::RecentFiles,
+            &active_loc,
+            None,
+        );
+        self.append_sidebar_nav_entry(
+            &self.inner.recent_box,
+            "folder-recent",
+            "Recent Locations",
+            VirtualLocation::Recent,
+            &active_loc,
+            None,
+        );
+
+        // 4. User Bookmarks
         let bookmarks = self.inner.core.db.list_bookmarks().unwrap_or_default();
         if bookmarks.is_empty() {
-            let hint = Label::new(Some("No bookmarks yet"));
-            hint.add_css_class("bx-muted");
+            let hint = Label::new(Some("Drag folder here"));
+            hint.add_css_class("bx-card-sub");
             hint.set_xalign(0.0);
-            hint.set_margin_start(8);
+            hint.set_margin_start(10);
             self.inner.bookmarks_box.append(&hint);
         } else {
             let all_ids: Vec<i64> = bookmarks.iter().map(|b| b.id).collect();
             for (idx, bm) in bookmarks.into_iter().enumerate() {
                 let bm_loc = VirtualLocation::Filesystem(PathBuf::from(&bm.path));
-                let row_btn = build_sidebar_row_button(&bm.icon_name, &bm.label);
-                if bm_loc == active_loc {
-                    row_btn.add_css_class("active-place");
-                }
-                let loc_click = bm_loc.clone();
-                let w_click = self.downgrade();
-                row_btn.connect_clicked(move |_| {
-                    if let Some(win) = Self::from_weak(&w_click) {
-                        win.navigate_to(loc_click.clone());
-                    }
-                });
-
-                let rc = GestureClick::builder().button(3).build();
-                let w_rc = self.downgrade();
-                let btn_anchor = row_btn.clone();
-                let ids_clone = all_ids.clone();
-                let label_clone = bm.label.clone();
-                let bm_id = bm.id;
-                rc.connect_pressed(move |g, _, _, _| {
-                    g.set_state(gtk4::EventSequenceState::Claimed);
-                    if let Some(win) = Self::from_weak(&w_rc) {
-                        win.open_place_context_popover(
-                            &btn_anchor,
-                            bm_loc.clone(),
-                            Some((bm_id, label_clone.clone(), idx, ids_clone.clone())),
-                        );
-                    }
-                });
-                row_btn.add_controller(rc);
-                self.inner.bookmarks_box.append(&row_btn);
+                let icon = if bm.icon_name == "folder-symbolic" {
+                    "folder"
+                } else {
+                    &bm.icon_name
+                };
+                self.append_sidebar_nav_entry(
+                    &self.inner.bookmarks_box,
+                    icon,
+                    &bm.label,
+                    bm_loc,
+                    &active_loc,
+                    Some((bm.id, bm.label.clone(), idx, all_ids.clone())),
+                );
             }
         }
 
-        // 3. Mounted & Removable Devices
+        // 5. Storage Partitions & Removable Devices with Dolphin-style Disk Capacity Bars
         let devices = list_mounted_and_removable_devices();
-        if devices.is_empty() {
-            let none = Label::new(Some("No removable volumes"));
-            none.add_css_class("bx-muted");
-            none.set_xalign(0.0);
-            none.set_margin_start(8);
-            self.inner.devices_box.append(&none);
-        } else {
-            for dev in devices {
-                let row = GtkBox::new(Orientation::Horizontal, 4);
-                let main_btn = build_sidebar_row_button("drive-harddisk-symbolic", &dev.name);
-                main_btn.set_hexpand(true);
-                let mount_path = dev.mount_path.clone();
-                let dev_id = dev.uuid_or_id.clone();
-                let is_mounted = dev.is_mounted;
-                let w_dev = self.downgrade();
-                main_btn.connect_clicked(move |_| {
-                    if let Some(win) = Self::from_weak(&w_dev) {
-                        if let Some(mp) = &mount_path {
-                            win.navigate_to(VirtualLocation::Filesystem(mp.clone()));
-                        } else if !is_mounted {
-                            match mount_unmounted_volume(&dev_id) {
-                                Ok(()) => win.refresh_sidebar(),
-                                Err(e) => show_message_dialog(
-                                    &win.inner.window,
-                                    "Mount Volume",
-                                    &e.to_string(),
-                                ),
-                            }
+        for dev in devices {
+            let dev_card = GtkBox::new(Orientation::Vertical, 2);
+            dev_card.add_css_class("bx-device-card");
+
+            let top_row = GtkBox::new(Orientation::Horizontal, 4);
+            let icon_name = if dev.is_network_mount {
+                "folder-remote"
+            } else if dev.is_system_partition {
+                "drive-harddisk"
+            } else {
+                "drive-removable-media"
+            };
+            let main_btn = build_sidebar_row_button(icon_name, &dev.name);
+            main_btn.set_hexpand(true);
+
+            if let Some(ref mp) = dev.mount_path {
+                if VirtualLocation::Filesystem(mp.clone()) == active_loc {
+                    main_btn.add_css_class("active-place");
+                }
+                let tip = if dev.total_bytes > 0 {
+                    format!(
+                        "{} ({})\n{} free of {}",
+                        mp.display(),
+                        dev.fs_type.as_deref().unwrap_or("volume"),
+                        format_bytes(dev.available_bytes),
+                        format_bytes(dev.total_bytes)
+                    )
+                } else {
+                    mp.display().to_string()
+                };
+                main_btn.set_tooltip_text(Some(&tip));
+            }
+
+            let mount_path = dev.mount_path.clone();
+            let dev_id = dev.uuid_or_id.clone();
+            let is_mounted = dev.is_mounted;
+            let w_dev = self.downgrade();
+            main_btn.connect_clicked(move |_| {
+                if let Some(win) = Self::from_weak(&w_dev) {
+                    if let Some(mp) = &mount_path {
+                        win.navigate_to(VirtualLocation::Filesystem(mp.clone()));
+                    } else if !is_mounted {
+                        match mount_unmounted_volume(&dev_id) {
+                            Ok(()) => win.refresh_sidebar(),
+                            Err(e) => show_message_dialog(
+                                &win.inner.window,
+                                "Mount Volume",
+                                &e.to_string(),
+                            ),
                         }
                     }
-                });
-                row.append(&main_btn);
+                }
+            });
+            top_row.append(&main_btn);
 
-                if dev.can_eject {
-                    let ej_btn = Button::from_icon_name("media-eject-symbolic");
-                    ej_btn.set_tooltip_text(Some("Eject Device"));
-                    let uid = dev.uuid_or_id.clone();
-                    let w_ej = self.downgrade();
-                    ej_btn.connect_clicked(move |_| {
-                        if let Some(win) = Self::from_weak(&w_ej) {
-                            if let Err(e) = eject_device_by_name_or_uuid(&uid) {
-                                show_message_dialog(&win.inner.window, "Eject", &e.to_string());
+            if dev.can_eject {
+                let ej_btn = Button::from_icon_name("media-eject-symbolic");
+                ej_btn.add_css_class("bx-tab-btn");
+                ej_btn.set_tooltip_text(Some("Eject Device"));
+                let uid = dev.uuid_or_id.clone();
+                let w_ej = self.downgrade();
+                ej_btn.connect_clicked(move |_| {
+                    if let Some(win) = Self::from_weak(&w_ej) {
+                        if let Err(e) = eject_device_by_name_or_uuid(&uid) {
+                            show_message_dialog(&win.inner.window, "Eject", &e.to_string());
+                        }
+                        win.refresh_sidebar();
+                    }
+                });
+                top_row.append(&ej_btn);
+            } else if dev.can_unmount && !dev.is_system_partition {
+                if let Some(mp) = dev.mount_path.clone() {
+                    let um_btn = Button::from_icon_name("media-eject-symbolic");
+                    um_btn.add_css_class("bx-tab-btn");
+                    um_btn.set_tooltip_text(Some("Unmount Volume"));
+                    let w_um = self.downgrade();
+                    um_btn.connect_clicked(move |_| {
+                        if let Some(win) = Self::from_weak(&w_um) {
+                            if let Err(e) = unmount_device_by_path(&mp) {
+                                show_message_dialog(&win.inner.window, "Unmount", &e.to_string());
                             }
                             win.refresh_sidebar();
                         }
                     });
-                    row.append(&ej_btn);
-                } else if dev.can_unmount {
-                    if let Some(mp) = dev.mount_path.clone() {
-                        let um_btn = Button::from_icon_name("media-eject-symbolic");
-                        um_btn.set_tooltip_text(Some("Unmount Volume"));
-                        let w_um = self.downgrade();
-                        um_btn.connect_clicked(move |_| {
-                            if let Some(win) = Self::from_weak(&w_um) {
-                                if let Err(e) = unmount_device_by_path(&mp) {
-                                    show_message_dialog(
-                                        &win.inner.window,
-                                        "Unmount",
-                                        &e.to_string(),
-                                    );
-                                }
-                                win.refresh_sidebar();
-                            }
-                        });
-                        row.append(&um_btn);
-                    }
+                    top_row.append(&um_btn);
                 }
-                self.inner.devices_box.append(&row);
             }
+
+            dev_card.append(&top_row);
+
+            if dev.is_mounted && dev.total_bytes > 0 {
+                let meter = ProgressBar::new();
+                meter.add_css_class("bx-device-meter");
+                meter.set_margin_start(8);
+                meter.set_margin_end(8);
+                meter.set_fraction(dev.used_fraction());
+                dev_card.append(&meter);
+            }
+
+            self.inner.devices_box.append(&dev_card);
         }
+    }
+
+    fn append_sidebar_nav_entry(
+        &self,
+        container: &GtkBox,
+        icon_name: &str,
+        label: &str,
+        loc: VirtualLocation,
+        active_loc: &VirtualLocation,
+        bookmark_meta: Option<(i64, String, usize, Vec<i64>)>,
+    ) {
+        let row_btn = build_sidebar_row_button(icon_name, label);
+        if &loc == active_loc {
+            row_btn.add_css_class("active-place");
+        }
+        let loc_click = loc.clone();
+        let w_click = self.downgrade();
+        row_btn.connect_clicked(move |_| {
+            if let Some(win) = Self::from_weak(&w_click) {
+                if win.inner.core.config().folder_open_behavior == FolderOpenBehavior::NewTab {
+                    win.new_tab(Some(loc_click.clone()));
+                } else {
+                    win.navigate_to(loc_click.clone());
+                }
+            }
+        });
+
+        let rc = GestureClick::builder().button(3).build();
+        let w_rc = self.downgrade();
+        let btn_anchor = row_btn.clone();
+        rc.connect_pressed(move |g, _, _, _| {
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            if let Some(win) = Self::from_weak(&w_rc) {
+                win.open_place_context_popover(&btn_anchor, loc.clone(), bookmark_meta.clone());
+            }
+        });
+        row_btn.add_controller(rc);
+        container.append(&row_btn);
     }
 
     fn open_place_context_popover(
@@ -1958,6 +2237,11 @@ impl BanyuxFilesWindow {
                 pill.add_css_class("active-tab");
             }
 
+            let tab_icon = Image::from_icon_name("folder");
+            tab_icon.set_pixel_size(14);
+            tab_icon.set_margin_start(4);
+            pill.append(&tab_icon);
+
             let label_txt = if is_split {
                 format!("{title} [Split]")
             } else {
@@ -1979,21 +2263,6 @@ impl BanyuxFilesWindow {
             pill.append(&sel_btn);
 
             if total > 1 {
-                if idx > 0 {
-                    let left_btn = Button::from_icon_name("pan-start-symbolic");
-                    left_btn.add_css_class("bx-tab-btn");
-                    left_btn.set_tooltip_text(Some("Move Tab Left"));
-                    let w_l = self.downgrade();
-                    left_btn.connect_clicked(move |_| {
-                        if let Some(win) = Self::from_weak(&w_l) {
-                            if win.inner.tabs.borrow_mut().reorder_tab(idx, idx - 1) {
-                                win.persist_session();
-                                win.rebuild_tab_strip();
-                            }
-                        }
-                    });
-                    pill.append(&left_btn);
-                }
                 let close_btn = Button::from_icon_name("window-close-symbolic");
                 close_btn.add_css_class("bx-tab-btn");
                 close_btn.set_tooltip_text(Some("Close Tab (Ctrl+W)"));
@@ -2007,6 +2276,20 @@ impl BanyuxFilesWindow {
             }
             self.inner.tab_list_box.append(&pill);
         }
+
+        // Put `+` New Tab button directly adjacent to the last tab pill (Dolphin/modern browser ergonomics)
+        let btn_new_tab = Button::from_icon_name("list-add-symbolic");
+        btn_new_tab.add_css_class("bx-tab-btn");
+        btn_new_tab.set_tooltip_text(Some("New Tab (Ctrl+T)"));
+        {
+            let w = self.downgrade();
+            btn_new_tab.connect_clicked(move |_| {
+                if let Some(win) = Self::from_weak(&w) {
+                    win.new_tab(None);
+                }
+            });
+        }
+        self.inner.tab_list_box.append(&btn_new_tab);
     }
 
     fn load_panes_from_current_tab(&self) {
@@ -2072,11 +2355,7 @@ impl BanyuxFilesWindow {
                 }
             }
             VirtualLocation::Trash => {
-                if is_primary {
-                    *self.inner.primary_monitor.borrow_mut() = None;
-                } else {
-                    *self.inner.secondary_monitor.borrow_mut() = None;
-                }
+                self.clear_pane_monitor(is_primary);
                 match list_trash_entries(&self.inner.core.paths.trash_dir) {
                     Ok(mut entries) => {
                         sort_entries(&mut entries, sk, so, cfg.folders_first);
@@ -2090,11 +2369,7 @@ impl BanyuxFilesWindow {
                 0
             }
             VirtualLocation::Recent => {
-                if is_primary {
-                    *self.inner.primary_monitor.borrow_mut() = None;
-                } else {
-                    *self.inner.secondary_monitor.borrow_mut() = None;
-                }
+                self.clear_pane_monitor(is_primary);
                 let recs = self
                     .inner
                     .core
@@ -2102,10 +2377,14 @@ impl BanyuxFilesWindow {
                     .list_recent_locations(60)
                     .unwrap_or_default();
                 let mut entries = Vec::new();
-                for rec in recs {
+                for rec in recs.into_iter().filter(|r| r.is_dir) {
                     let p = PathBuf::from(&rec.path);
-                    if let Ok(e) = inspect_path(&p, false) {
+                    if let Ok(mut e) = inspect_path(&p, false) {
                         if !e.is_hidden || cfg.show_hidden_files {
+                            e.folder_item_count = files_core::fs_listing::count_dir_items_fast(
+                                &p,
+                                cfg.show_hidden_files,
+                            );
                             entries.push(e);
                         }
                     }
@@ -2113,6 +2392,73 @@ impl BanyuxFilesWindow {
                 pane.set_entries(loc, &entries, None, None);
                 0
             }
+            VirtualLocation::RecentFiles => {
+                self.clear_pane_monitor(is_primary);
+                let data_root = self
+                    .inner
+                    .core
+                    .paths
+                    .data_dir
+                    .parent()
+                    .unwrap_or(&self.inner.core.paths.home_dir);
+                let mut seen = HashSet::new();
+                let mut entries = Vec::new();
+
+                for p in parse_freedesktop_recently_used_xbel(data_root, 80) {
+                    if seen.insert(p.clone()) {
+                        if let Ok(e) = inspect_path(&p, false) {
+                            if !e.is_dir && (!e.is_hidden || cfg.show_hidden_files) {
+                                entries.push(e);
+                            }
+                        }
+                    }
+                }
+                for rec in self
+                    .inner
+                    .core
+                    .db
+                    .list_recent_locations(60)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| !r.is_dir)
+                {
+                    let p = PathBuf::from(rec.path);
+                    if seen.insert(p.clone()) {
+                        if let Ok(e) = inspect_path(&p, false) {
+                            if !e.is_hidden || cfg.show_hidden_files {
+                                entries.push(e);
+                            }
+                        }
+                    }
+                }
+                pane.set_entries(loc, &entries, None, None);
+                0
+            }
+            VirtualLocation::Network => {
+                self.clear_pane_monitor(is_primary);
+                let mut entries = Vec::new();
+                for mount in list_active_gvfs_mounts() {
+                    if let Some(mp) = mount.mount_path {
+                        if let Ok(mut e) = inspect_path(&mp, false) {
+                            e.name = mount.name;
+                            entries.push(e);
+                        }
+                    }
+                }
+                let notice = entries
+                    .is_empty()
+                    .then_some("No active remote mounts. Click 'Connect to Server...' above to mount SFTP, SMB, FTP, or WebDAV.");
+                pane.set_entries(loc, &entries, notice, None);
+                0
+            }
+        }
+    }
+
+    fn clear_pane_monitor(&self, is_primary: bool) {
+        if is_primary {
+            *self.inner.primary_monitor.borrow_mut() = None;
+        } else {
+            *self.inner.secondary_monitor.borrow_mut() = None;
         }
     }
 
@@ -2192,7 +2538,6 @@ impl BanyuxFilesWindow {
         self.rebuild_breadcrumbs(&active_loc);
         self.update_status_and_disk_bar();
 
-        // Update Info/Preview panel for current selection or current folder
         let selected = self
             .with_active_pane(|p| p.selected_entries())
             .unwrap_or_default();
@@ -2203,7 +2548,7 @@ impl BanyuxFilesWindow {
         } else {
             self.inner
                 .info_panel
-                .show_empty_state(active_loc.as_filesystem_path());
+                .show_empty_state(Some(&self.inner.core), active_loc.as_filesystem_path());
         }
     }
 
@@ -2214,7 +2559,7 @@ impl BanyuxFilesWindow {
 
         for (idx, seg) in segs.into_iter().enumerate() {
             if idx > 0 {
-                let sep = Label::new(Some("/"));
+                let sep = Label::new(Some(">"));
                 sep.add_css_class("bx-muted");
                 self.inner.crumbs_box.append(&sep);
             }
@@ -2261,23 +2606,31 @@ impl BanyuxFilesWindow {
             let loc = self.active_location();
             self.inner
                 .info_panel
-                .show_empty_state(loc.as_filesystem_path());
+                .show_empty_state(Some(&self.inner.core), loc.as_filesystem_path());
         }
         self.update_status_and_disk_bar();
     }
 
     fn update_status_and_disk_bar(&self) {
-        let total_shown = self.active_entry_count();
+        let (folders, files, total_bytes) = self
+            .with_active_pane(|p| p.folder_and_file_counts())
+            .unwrap_or((0, 0, 0));
         let hidden = self.inner.last_hidden_count.get();
         let selected = self
             .with_active_pane(|p| p.selected_entries())
             .unwrap_or_default();
 
-        let mut summary = if hidden > 0 {
-            format!("{total_shown} items ({hidden} hidden)")
+        let mut summary = if files > 0 {
+            format!(
+                "{folders} folder(s), {files} file(s) ({})",
+                format_bytes(total_bytes)
+            )
         } else {
-            format!("{total_shown} items")
+            format!("{folders} folder(s)")
         };
+        if hidden > 0 {
+            summary.push_str(&format!("  [{hidden} hidden]"));
+        }
 
         if !selected.is_empty() {
             let sel_bytes: u64 = selected
@@ -2297,7 +2650,7 @@ impl BanyuxFilesWindow {
             self.inner
                 .btn_transfers
                 .set_label(&format!("Transfers ({active_transfers})"));
-            summary.push_str(&format!("  |  {active_transfers} active transfer(s)"));
+            summary.push_str(&format!("  |  {active_transfers} active job(s)"));
         } else {
             self.inner.btn_transfers.set_label("Transfers");
         }
@@ -2438,11 +2791,13 @@ impl BanyuxFilesWindow {
                 let w_done = self.downgrade();
                 show_create_archive_dialog(
                     &self.inner.window,
+                    self.inner.core.clone(),
                     paths,
                     dest,
                     Rc::new(move || {
                         if let Some(win) = Self::from_weak(&w_done) {
-                            win.refresh_all();
+                            win.ensure_transfer_monitor_timer();
+                            win.update_status_and_disk_bar();
                         }
                     }),
                 );
@@ -2458,11 +2813,12 @@ impl BanyuxFilesWindow {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| self.inner.core.paths.home_dir.clone());
                 let out_dir = parent.join(clean_stem);
-                if let Err(e) = extract_archive(&archive_path, &out_dir) {
-                    show_message_dialog(&self.inner.window, "Extract Archive", &e.to_string());
-                } else {
-                    self.refresh_all();
-                }
+                self.enqueue_transfer(
+                    TransferOpKind::ExtractArchive,
+                    vec![archive_path],
+                    Some(out_dir),
+                    false,
+                );
             }
             PaneContextAction::ExtractTo(archive_path) => {
                 let parent = archive_path
@@ -2472,11 +2828,13 @@ impl BanyuxFilesWindow {
                 let w_done = self.downgrade();
                 show_extract_to_dialog(
                     &self.inner.window,
+                    self.inner.core.clone(),
                     archive_path,
                     parent,
                     Rc::new(move || {
                         if let Some(win) = Self::from_weak(&w_done) {
-                            win.refresh_all();
+                            win.ensure_transfer_monitor_timer();
+                            win.update_status_and_disk_bar();
                         }
                     }),
                 );
@@ -2574,12 +2932,7 @@ impl BanyuxFilesWindow {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| dir.display().to_string());
-        if let Err(e) = self
-            .inner
-            .core
-            .db
-            .add_bookmark(&label, dir, "folder-symbolic")
-        {
+        if let Err(e) = self.inner.core.db.add_bookmark(&label, dir, "folder") {
             show_message_dialog(&self.inner.window, "Bookmark", &e.to_string());
         } else {
             self.refresh_sidebar();
@@ -2714,7 +3067,7 @@ impl BanyuxFilesWindow {
             show_message_dialog(
                 &self.inner.window,
                 "Open in Terminal",
-                "Virtual locations (Trash / Recent) cannot be opened in a shell terminal.",
+                "Virtual locations cannot be opened directly in a shell terminal.",
             );
             return;
         };
@@ -2923,7 +3276,7 @@ impl BanyuxFilesWindow {
 
     fn adjust_icon_zoom(&self, delta: i32) {
         let mut cfg = self.inner.core.config();
-        cfg.icon_size_px = (cfg.icon_size_px as i32 + delta).clamp(24, 128) as u32;
+        cfg.icon_size_px = (cfg.icon_size_px as i32 + delta).clamp(32, 128) as u32;
         if let Ok(clean) = self.inner.core.update_config(cfg) {
             if let Some(p) = self.inner.primary_pane.borrow().as_ref() {
                 p.apply_preferences(clean.click_activation, clean.icon_size_px);
@@ -2942,6 +3295,9 @@ impl BanyuxFilesWindow {
         self.inner.toolbar_box.set_visible(cfg.show_toolbar);
         self.inner.info_panel.root.set_visible(cfg.show_info_panel);
         self.inner.info_panel.invalidate_cache();
+        self.inner
+            .search_index_cb
+            .set_active(cfg.enable_search_index);
         if let Some(p) = self.inner.primary_pane.borrow().as_ref() {
             p.apply_preferences(cfg.click_activation, cfg.icon_size_px);
         }
@@ -2999,6 +3355,9 @@ impl BanyuxFilesWindow {
     fn launch_search_with_scope(&self, scope: SearchScope) {
         let cfg = self.inner.core.config();
         let ext_txt = self.inner.search_ext_entry.text().trim().to_string();
+        let content_txt = self.inner.search_content_entry.text().trim().to_string();
+        let tag_txt = self.inner.search_tag_entry.text().trim().to_string();
+
         let type_filter = match self.inner.search_type_dd.selected() {
             1 => SearchTypeFilter::Folders,
             2 => SearchTypeFilter::Files,
@@ -3032,6 +3391,9 @@ impl BanyuxFilesWindow {
             scope,
             name_contains: self.inner.search_entry.text().to_string(),
             extension: (!ext_txt.is_empty()).then_some(ext_txt),
+            content_contains: (!content_txt.is_empty()).then_some(content_txt),
+            tag_filter: (!tag_txt.is_empty()).then_some(tag_txt),
+            min_rating: None,
             type_filter,
             min_size_bytes,
             max_size_bytes: None,
@@ -3040,6 +3402,8 @@ impl BanyuxFilesWindow {
             max_results: cfg.search_max_results,
             sort_key: self.inner.sort_key.get(),
             sort_order: self.inner.sort_order.get(),
+            use_index_backend: self.inner.search_index_cb.is_active(),
+            db: Some(self.inner.core.db.clone()),
         };
 
         let handle = spawn_search(query);
@@ -3050,39 +3414,31 @@ impl BanyuxFilesWindow {
             let Some(win) = Self::from_weak(&w) else {
                 return glib::ControlFlow::Break;
             };
-            let is_current = win.inner.active_search.borrow().as_ref().is_some();
-            if !is_current {
+            if win.inner.active_search.borrow().is_none() {
                 return glib::ControlFlow::Break;
             }
 
             let snap = handle.snapshot();
             let loc = win.active_location();
+            let backend = if snap.backend_used.is_empty() {
+                "Filesystem Walk"
+            } else {
+                &snap.backend_used
+            };
             let status_txt = if snap.finished {
                 if snap.cancelled {
                     format!(
-                        "Search cancelled: {} match(es) across {} scanned folder(s)",
-                        snap.results.len(),
-                        snap.scanned_dirs
-                    )
-                } else if snap.errors.is_empty() {
-                    format!(
-                        "Search finished: {} match(es) across {} scanned folder(s)",
-                        snap.results.len(),
-                        snap.scanned_dirs
+                        "Search cancelled ({backend}): {} match(es)",
+                        snap.results.len()
                     )
                 } else {
                     format!(
-                        "Search finished: {} match(es) ({} inaccessible folder(s) skipped)",
-                        snap.results.len(),
-                        snap.errors.len()
+                        "Search complete ({backend}): {} match(es)",
+                        snap.results.len()
                     )
                 }
             } else {
-                format!(
-                    "Searching... {} match(es) in {} folder(s)",
-                    snap.results.len(),
-                    snap.scanned_dirs
-                )
+                format!("Searching ({backend})... {} match(es)", snap.results.len())
             };
 
             let notice = (!snap.errors.is_empty() && snap.results.is_empty())

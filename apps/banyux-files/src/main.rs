@@ -50,8 +50,10 @@ struct StatusReport {
     theme: String,
     default_view_mode: String,
     standard_places_count: usize,
+    storage_devices_count: usize,
     terminal_executable: Option<String>,
     archive_formats_supported: Vec<&'static str>,
+    media_and_metadata_backends: Vec<&'static str>,
 }
 
 fn is_running_as_root() -> bool {
@@ -126,11 +128,41 @@ fn detect_archive_formats() -> Vec<&'static str> {
     let mut formats = vec!["zip (pure-rust)", "tar (pure-rust)", "tar.gz (pure-rust)"];
     if find_bin("bsdtar").is_some() || find_bin("tar").is_some() {
         formats.push("tar.xz (libarchive/tar)");
+        formats.push("tar.zst (zstandard)");
     }
     if find_bin("7z").is_some() || find_bin("7zz").is_some() {
-        formats.push("7z (7-zip)");
+        formats.push("7z (7-zip create/extract)");
     }
     formats
+}
+
+fn detect_media_and_metadata_backends() -> Vec<&'static str> {
+    let mut list = vec![
+        "gdk-pixbuf (raster/svg thumbnails)",
+        "xattr + sqlite (tags/rating/comments)",
+        "sqlite search index cache + content grep",
+        "freedesktop recently-used.xbel",
+        "proc-mounts + statvfs partitions",
+    ];
+    if find_bin("pdftoppm").is_some() {
+        list.push("pdftoppm (PDF page-1 visual renderer)");
+    }
+    if find_bin("ffmpeg").is_some() {
+        list.push("ffmpeg (video frame thumbnailer)");
+    }
+    if find_bin("ffprobe").is_some() {
+        list.push("ffprobe (audio/video codec & duration)");
+    }
+    if find_bin("gio").is_some() {
+        list.push("gio/gvfs (remote sftp/smb/ftp/davs)");
+    }
+    if find_bin("udisksctl").is_some() {
+        list.push("udisksctl (removable drive mount)");
+    }
+    if find_bin("plocate").is_some() || find_bin("locate").is_some() {
+        list.push("plocate/locate (external index)");
+    }
+    list
 }
 
 fn find_bin(name: &str) -> Option<PathBuf> {
@@ -149,6 +181,7 @@ fn build_status_report(core: &FileManagerCore) -> Result<StatusReport, String> {
     let jmode = core.db.journal_mode().map_err(|e| e.to_string())?;
     let cfg_root = core.paths.config_dir.parent().unwrap_or(Path::new("/tmp"));
     let places = discover_standard_places(&core.paths.home_dir, cfg_root);
+    let devices = files_core::desktop::list_mounted_and_removable_devices();
     let term = resolve_terminal_executable(cfg.terminal_executable.as_deref())
         .map(|p| p.display().to_string());
 
@@ -166,8 +199,10 @@ fn build_status_report(core: &FileManagerCore) -> Result<StatusReport, String> {
         theme: format!("{:?}", cfg.theme),
         default_view_mode: format!("{:?}", cfg.default_view_mode),
         standard_places_count: places.len(),
+        storage_devices_count: devices.len(),
         terminal_executable: term,
         archive_formats_supported: detect_archive_formats(),
+        media_and_metadata_backends: detect_media_and_metadata_backends(),
     })
 }
 
@@ -188,6 +223,7 @@ fn run_doctor(core: &FileManagerCore) -> ExitCode {
             println!("  Thumbnail Cache   : {}", rep.thumbnails_dir);
             println!("  XDG Trash Root    : {}", rep.trash_dir);
             println!("  XDG Places Found  : {}", rep.standard_places_count);
+            println!("  Storage Devices   : {}", rep.storage_devices_count);
             println!(
                 "  Terminal Backend  : {}",
                 rep.terminal_executable
@@ -197,6 +233,10 @@ fn run_doctor(core: &FileManagerCore) -> ExitCode {
             println!(
                 "  Archive Backends  : {}",
                 rep.archive_formats_supported.join(", ")
+            );
+            println!(
+                "  Active Backends   : {}",
+                rep.media_and_metadata_backends.join(", ")
             );
             if rep.sqlite_journal_mode.eq_ignore_ascii_case("wal") {
                 println!("Result: PASS");

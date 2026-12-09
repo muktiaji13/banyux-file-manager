@@ -11,6 +11,8 @@ pub enum VirtualLocation {
     Filesystem(PathBuf),
     Trash,
     Recent,
+    RecentFiles,
+    Network,
 }
 
 impl VirtualLocation {
@@ -19,6 +21,8 @@ impl VirtualLocation {
             Self::Filesystem(p) => p.to_string_lossy().into_owned(),
             Self::Trash => "trash://".to_string(),
             Self::Recent => "recent://".to_string(),
+            Self::RecentFiles => "recent-files://".to_string(),
+            Self::Network => "network://".to_string(),
         }
     }
 
@@ -30,14 +34,16 @@ impl VirtualLocation {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "/".to_string()),
             Self::Trash => "Trash".to_string(),
-            Self::Recent => "Recent".to_string(),
+            Self::Recent => "Recent Locations".to_string(),
+            Self::RecentFiles => "Recent Files".to_string(),
+            Self::Network => "Network".to_string(),
         }
     }
 
     pub fn as_filesystem_path(&self) -> Option<&Path> {
         match self {
             Self::Filesystem(p) => Some(p.as_path()),
-            Self::Trash | Self::Recent => None,
+            Self::Trash | Self::Recent | Self::RecentFiles | Self::Network => None,
         }
     }
 }
@@ -112,6 +118,14 @@ pub fn parse_location_input(
     if trimmed.eq_ignore_ascii_case("recent://") || trimmed.eq_ignore_ascii_case("recent:///") {
         return Ok(VirtualLocation::Recent);
     }
+    if trimmed.eq_ignore_ascii_case("recent-files://")
+        || trimmed.eq_ignore_ascii_case("recent-files:///")
+    {
+        return Ok(VirtualLocation::RecentFiles);
+    }
+    if trimmed.eq_ignore_ascii_case("network://") || trimmed.eq_ignore_ascii_case("network:///") {
+        return Ok(VirtualLocation::Network);
+    }
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
             format!("/{after_host}")
@@ -162,8 +176,16 @@ pub fn build_breadcrumbs(loc: &VirtualLocation, home_dir: &Path) -> Vec<Breadcru
             target: VirtualLocation::Trash,
         }],
         VirtualLocation::Recent => vec![BreadcrumbSegment {
-            label: "Recent".to_string(),
+            label: "Recent Locations".to_string(),
             target: VirtualLocation::Recent,
+        }],
+        VirtualLocation::RecentFiles => vec![BreadcrumbSegment {
+            label: "Recent Files".to_string(),
+            target: VirtualLocation::RecentFiles,
+        }],
+        VirtualLocation::Network => vec![BreadcrumbSegment {
+            label: "Network".to_string(),
+            target: VirtualLocation::Network,
         }],
         VirtualLocation::Filesystem(path) => {
             if let Ok(rel_home) = path.strip_prefix(home_dir) {
@@ -236,7 +258,10 @@ impl PaneNavState {
     pub fn can_go_up(&self) -> bool {
         match &self.current {
             VirtualLocation::Filesystem(p) => p.parent().is_some() && p != Path::new("/"),
-            VirtualLocation::Trash | VirtualLocation::Recent => false,
+            VirtualLocation::Trash
+            | VirtualLocation::Recent
+            | VirtualLocation::RecentFiles
+            | VirtualLocation::Network => false,
         }
     }
 
@@ -272,7 +297,10 @@ impl PaneNavState {
     pub fn go_up(&mut self) -> Option<&VirtualLocation> {
         let parent = match &self.current {
             VirtualLocation::Filesystem(p) => p.parent().map(Path::to_path_buf),
-            VirtualLocation::Trash | VirtualLocation::Recent => None,
+            VirtualLocation::Trash
+            | VirtualLocation::Recent
+            | VirtualLocation::RecentFiles
+            | VirtualLocation::Network => None,
         }?;
         if VirtualLocation::Filesystem(parent.clone()) == self.current {
             return None;
@@ -548,7 +576,10 @@ impl WorkspaceTabs {
                     .and_then(|s| parse_location_input(s, home_dir, None).ok())
                     .filter(|loc| match loc {
                         VirtualLocation::Filesystem(p) => p.is_dir(),
-                        VirtualLocation::Trash | VirtualLocation::Recent => true,
+                        VirtualLocation::Trash
+                        | VirtualLocation::Recent
+                        | VirtualLocation::RecentFiles
+                        | VirtualLocation::Network => true,
                     });
                 tab.set_split_enabled(true, sec_loc);
                 tab.active_pane = if rec.secondary_active {

@@ -156,10 +156,12 @@ pub struct AppConfig {
 
     // Performance
     pub enable_thumbnails: bool,
+    pub enable_media_pdf_thumbnails: bool,
     pub thumbnail_cache_limit_mib: u32,
     pub max_thumbnail_source_mib: u32,
     pub max_preview_text_kib: u32,
     pub search_max_results: usize,
+    pub enable_search_index: bool,
 
     // Advanced
     pub terminal_executable: Option<String>,
@@ -174,12 +176,12 @@ impl Default for AppConfig {
         Self {
             startup_location: None,
             restore_session_tabs: true,
-            default_view_mode: ViewMode::Details,
+            default_view_mode: ViewMode::Icons,
             default_sort_key: SortKey::Name,
             default_sort_order: SortOrder::Ascending,
             folders_first: true,
             theme: ThemePreference::Dark,
-            icon_size_px: 48,
+            icon_size_px: 64,
             show_sidebar: true,
             show_toolbar: true,
             show_preview_panel: true,
@@ -190,10 +192,12 @@ impl Default for AppConfig {
             confirm_permanent_delete: true,
             folder_open_behavior: FolderOpenBehavior::SameTab,
             enable_thumbnails: true,
+            enable_media_pdf_thumbnails: true,
             thumbnail_cache_limit_mib: 128,
-            max_thumbnail_source_mib: 24,
+            max_thumbnail_source_mib: 32,
             max_preview_text_kib: 64,
             search_max_results: 1_500,
+            enable_search_index: false,
             terminal_executable: None,
             archive_backend: ArchiveBackendPreference::Auto,
             log_level: "info".to_string(),

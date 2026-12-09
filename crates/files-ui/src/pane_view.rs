@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 //
-// Virtualized GTK4 file browsing pane supporting Details (ColumnView),
-// Icon Grid (GridView), and Compact List (GridView) over a single gio::ListStore,
-// with lazy non-blocking thumbnail loading, drag-and-drop, and dynamic context menus.
+// Virtualized GTK4 file browsing pane supporting:
+// - Icon Grid (`GridView` with full-color themed icons, Image/PDF/Video lazy thumbnails,
+//   and Dolphin-style type + folder item-count / byte-size captions)
+// - Details List (`ColumnView` with full-color icons, folder item counts, and permissions)
+// - Compact List (`GridView` multi-column horizontal layout)
 
 use crate::item_object::FileEntryObject;
-use crate::panels::clear_box;
+use crate::panels::apply_rich_icon_to_image;
 use files_core::archive::detect_archive_format;
 use files_core::config::{ClickActivation, CustomActionSpec, ViewMode};
 use files_core::fs_listing::{format_bytes, format_timestamp_local, EntryCategory, FileEntry};
 use files_core::navigation::VirtualLocation;
 use files_core::FileManagerCore;
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib::{self, WeakRef};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, ColumnView, ColumnViewColumn, DragSource, DropTarget,
     GestureClick, GridView, Image, Label, ListItem, MultiSelection, Orientation, Picture,
-    PolicyType, Popover, ScrolledWindow, Separator, SignalListItemFactory, Stack, Widget,
+    PolicyType, Popover, ScrolledWindow, Separator, SignalListItemFactory, Stack,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -68,6 +71,7 @@ pub struct FilePaneView {
     pane_header: GtkBox,
     pane_title_lbl: Label,
     trash_banner: GtkBox,
+    network_banner: GtkBox,
     search_banner: GtkBox,
     search_banner_lbl: Label,
     notice_bar: GtkBox,
@@ -92,6 +96,7 @@ pub struct PaneCallbacks {
     pub on_context_action: Rc<dyn Fn(PaneContextAction)>,
     pub on_close_split: Rc<dyn Fn()>,
     pub on_exit_search: Rc<dyn Fn()>,
+    pub on_connect_remote: Rc<dyn Fn()>,
     pub on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
     pub has_clipboard_items: Rc<dyn Fn() -> bool>,
 }
@@ -112,7 +117,8 @@ impl FilePaneView {
         pane_header.add_css_class("bx-pane-header");
         pane_header.set_visible(false);
 
-        let pane_icon = Image::from_icon_name("folder-symbolic");
+        let pane_icon = Image::from_icon_name("folder");
+        pane_icon.set_pixel_size(16);
         pane_header.append(&pane_icon);
 
         let pane_title_lbl = Label::new(Some(&initial_loc.display_uri()));
@@ -135,7 +141,7 @@ impl FilePaneView {
         trash_banner.add_css_class("bx-trash-banner");
         trash_banner.set_visible(false);
         let trash_lbl = Label::new(Some(
-            "Trash - Items here can be restored to their original folders or deleted permanently.",
+            "Trash - Restore items to their original folders or empty Trash permanently.",
         ));
         trash_lbl.set_xalign(0.0);
         trash_lbl.set_hexpand(true);
@@ -150,6 +156,26 @@ impl FilePaneView {
         trash_banner.append(&empty_trash_btn);
         root.append(&trash_banner);
 
+        // Remote Network GVFS banner
+        let network_banner = GtkBox::new(Orientation::Horizontal, 8);
+        network_banner.add_css_class("bx-trash-banner");
+        network_banner.set_visible(false);
+        let net_lbl = Label::new(Some(
+            "Remote Network (GVFS) - Browse mounted shares or connect to SFTP, SMB, FTP, or WebDAV servers.",
+        ));
+        net_lbl.set_xalign(0.0);
+        net_lbl.set_hexpand(true);
+        net_lbl.set_wrap(true);
+        let connect_net_btn = Button::with_label("Connect to Server...");
+        connect_net_btn.add_css_class("bx-primary-btn");
+        {
+            let cb_net = cb.clone();
+            connect_net_btn.connect_clicked(move |_| (cb_net.on_connect_remote)());
+        }
+        network_banner.append(&net_lbl);
+        network_banner.append(&connect_net_btn);
+        root.append(&network_banner);
+
         // Search results banner
         let search_banner = GtkBox::new(Orientation::Horizontal, 8);
         search_banner.add_css_class("bx-trash-banner");
@@ -159,13 +185,13 @@ impl FilePaneView {
         search_banner_lbl.set_hexpand(true);
         search_banner.append(&search_banner_lbl);
 
-        let reveal_btn = Button::with_label("Reveal Selected Folder");
-        let exit_search_btn = Button::with_label("Back to Folder");
+        let reveal_btn = Button::with_label("Reveal in Folder");
+        let exit_search_btn = Button::with_label("Exit Search");
         search_banner.append(&reveal_btn);
         search_banner.append(&exit_search_btn);
         root.append(&search_banner);
 
-        // Notice / error bar for permission errors or empty folders
+        // Notice bar for permission errors or empty folders
         let notice_bar = GtkBox::new(Orientation::Horizontal, 8);
         notice_bar.add_css_class("bx-pane-header");
         notice_bar.set_visible(false);
@@ -191,7 +217,7 @@ impl FilePaneView {
         details_scroll.set_policy(PolicyType::Automatic, PolicyType::Automatic);
         details_scroll.set_child(Some(&details_view));
 
-        // 2. Virtualized Icon GridView
+        // 2. Virtualized Dolphin-style Icon GridView
         let icons_view = build_icons_grid_view(
             &selection,
             cfg.click_activation,
@@ -220,9 +246,9 @@ impl FilePaneView {
         let view_stack = Stack::new();
         view_stack.set_hexpand(true);
         view_stack.set_vexpand(true);
-        view_stack.add_named(&details_scroll, Some("details"));
         view_stack.add_named(&icons_scroll, Some("icons"));
         view_stack.add_named(&compact_scroll, Some("compact"));
+        view_stack.add_named(&details_scroll, Some("details"));
         root.append(&view_stack);
 
         let pane = Self {
@@ -230,6 +256,7 @@ impl FilePaneView {
             pane_header,
             pane_title_lbl,
             trash_banner,
+            network_banner,
             search_banner,
             search_banner_lbl,
             notice_bar,
@@ -268,7 +295,6 @@ impl FilePaneView {
         reveal_btn: &Button,
         exit_search_btn: &Button,
     ) {
-        // Focus notification when clicking anywhere inside the pane
         let focus_click = GestureClick::builder().button(0).build();
         {
             let cb_focus = cb.clone();
@@ -278,7 +304,6 @@ impl FilePaneView {
         }
         self.root.add_controller(focus_click);
 
-        // Item activation on all 3 virtualized views
         for_each_activate(
             &self.details_view,
             &self.icons_view,
@@ -287,7 +312,6 @@ impl FilePaneView {
             cb.clone(),
         );
 
-        // Selection changed notification
         {
             let p_sel = self.clone();
             let cb_sel = cb.clone();
@@ -296,7 +320,6 @@ impl FilePaneView {
             });
         }
 
-        // Trash banner actions
         {
             let p_tr = self.clone();
             let cb_tr = cb.clone();
@@ -314,7 +337,6 @@ impl FilePaneView {
             });
         }
 
-        // Search banner actions
         {
             let p_rv = self.clone();
             let cb_rv = cb.clone();
@@ -331,7 +353,6 @@ impl FilePaneView {
             });
         }
 
-        // Right-click context menu controller on view_stack
         let right_click = GestureClick::builder().button(3).build();
         {
             let p_ctx = self.clone();
@@ -345,7 +366,6 @@ impl FilePaneView {
         }
         self.view_stack.add_controller(right_click);
 
-        // DragSource (export selected paths)
         let drag_source = DragSource::builder()
             .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE)
             .build();
@@ -366,7 +386,6 @@ impl FilePaneView {
         }
         self.view_stack.add_controller(drag_source);
 
-        // DropTarget (accept dropped paths into current directory)
         let drop_target = DropTarget::new(
             glib::Type::STRING,
             gdk::DragAction::COPY | gdk::DragAction::MOVE,
@@ -406,9 +425,15 @@ impl FilePaneView {
 
     pub fn set_active_visual(&self, active: bool, split_visible: bool) {
         self.pane_header.set_visible(split_visible);
-        if active && split_visible {
-            self.root.add_css_class("active-pane");
+        if split_visible {
+            self.root.add_css_class("split-mode");
+            if active {
+                self.root.add_css_class("active-pane");
+            } else {
+                self.root.remove_css_class("active-pane");
+            }
         } else {
+            self.root.remove_css_class("split-mode");
             self.root.remove_css_class("active-pane");
         }
     }
@@ -445,6 +470,9 @@ impl FilePaneView {
         self.is_search_mode.set(is_search);
         self.trash_banner
             .set_visible(!is_search && matches!(loc, VirtualLocation::Trash));
+        self.network_banner
+            .set_visible(!is_search && matches!(loc, VirtualLocation::Network));
+
         if let Some(summary) = search_summary {
             self.search_banner_lbl.set_text(summary);
             self.search_banner.set_visible(true);
@@ -455,8 +483,8 @@ impl FilePaneView {
         if let Some(msg) = notice {
             self.notice_lbl.set_text(msg);
             self.notice_bar.set_visible(true);
-        } else if entries.is_empty() {
-            self.notice_lbl.set_text("This location is empty.");
+        } else if entries.is_empty() && !matches!(loc, VirtualLocation::Network) {
+            self.notice_lbl.set_text("Folder is empty");
             self.notice_bar.set_visible(true);
         } else {
             self.notice_bar.set_visible(false);
@@ -472,6 +500,25 @@ impl FilePaneView {
 
     pub fn entry_count(&self) -> u32 {
         self.store.n_items()
+    }
+
+    pub fn folder_and_file_counts(&self) -> (usize, usize, u64) {
+        let n = self.store.n_items();
+        let mut folders = 0usize;
+        let mut files = 0usize;
+        let mut total_bytes = 0u64;
+        for i in 0..n {
+            if let Some(obj) = self.store.item(i).and_downcast::<FileEntryObject>() {
+                let e = obj.entry();
+                if e.is_dir {
+                    folders += 1;
+                } else {
+                    files += 1;
+                    total_bytes = total_bytes.saturating_add(e.size_bytes);
+                }
+            }
+        }
+        (folders, files, total_bytes)
     }
 
     pub fn selected_entries(&self) -> Vec<FileEntry> {
@@ -535,7 +582,7 @@ impl FilePaneView {
         menu_box.set_margin_bottom(6);
         menu_box.set_margin_start(6);
         menu_box.set_margin_end(6);
-        menu_box.set_width_request(220);
+        menu_box.set_width_request(224);
 
         let loc = self.current_location.borrow().clone();
         let selected = self.selected_entries();
@@ -669,7 +716,9 @@ impl FilePaneView {
                     false,
                 );
             }
-            if self.is_search_mode.get() {
+            if self.is_search_mode.get()
+                || matches!(loc, VirtualLocation::RecentFiles | VirtualLocation::Recent)
+            {
                 add_item(
                     "Reveal in Parent Folder",
                     PaneContextAction::RevealInParent(item.path.clone()),
@@ -766,7 +815,6 @@ impl FilePaneView {
                 false,
             );
         } else {
-            // Multiple selection (>= 2 items)
             add_item(
                 "Cut Selected",
                 PaneContextAction::Cut(selected_paths.clone()),
@@ -861,14 +909,10 @@ fn for_each_activate(
         let st = store.clone();
         compact.connect_activate(move |_, pos| {
             if let Some(obj) = st.item(pos).and_downcast::<FileEntryObject>() {
-                (cb_c(&cb, obj.entry()));
+                (cb.on_activate_entry)(obj.entry());
             }
         });
     }
-}
-
-fn cb_c(cb: &PaneCallbacks, entry: FileEntry) {
-    (cb.on_activate_entry)(entry);
 }
 
 fn parse_dropped_paths(raw: &str) -> Vec<PathBuf> {
@@ -879,19 +923,41 @@ fn parse_dropped_paths(raw: &str) -> Vec<PathBuf> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("file://") {
-            let p = PathBuf::from(rest);
-            if p.is_absolute() {
-                out.push(p);
-            }
-        } else {
-            let p = PathBuf::from(trimmed);
-            if p.is_absolute() {
-                out.push(p);
-            }
+        let p = PathBuf::from(trimmed.strip_prefix("file://").unwrap_or(trimmed));
+        if p.is_absolute() {
+            out.push(p);
         }
     }
     out
+}
+
+fn format_folder_count_or_size(entry: &FileEntry) -> String {
+    if entry.is_dir {
+        match entry.folder_item_count {
+            Some(1) => "1 item".to_string(),
+            Some(n) => format!("{n} items"),
+            None => "Folder".to_string(),
+        }
+    } else {
+        format_bytes(entry.size_bytes)
+    }
+}
+
+fn concise_card_type_label(entry: &FileEntry) -> String {
+    if entry.is_dir {
+        return "Folder".to_string();
+    }
+    if let Some(fmt) = detect_archive_format(&entry.path) {
+        return match fmt {
+            files_core::archive::ArchiveFormat::Zip => "Zip archive".to_string(),
+            files_core::archive::ArchiveFormat::Tar => "Tar archive".to_string(),
+            files_core::archive::ArchiveFormat::TarGz => "Tar.gz archive".to_string(),
+            files_core::archive::ArchiveFormat::TarXz => "Tar.xz archive".to_string(),
+            files_core::archive::ArchiveFormat::TarZst => "Tar.zst archive".to_string(),
+            files_core::archive::ArchiveFormat::SevenZip => "7-Zip archive".to_string(),
+        };
+    }
+    entry.category.type_label().to_string()
 }
 
 fn build_details_column_view(
@@ -903,19 +969,18 @@ fn build_details_column_view(
     cv.set_show_column_separators(false);
     cv.set_single_click_activate(click_mode == ClickActivation::SingleClick);
 
-    // Column 1: Name + Icon + Symlink Emblem
+    // Column 1: Full-Color Icon + Name + Symlink Emblem
     let name_factory = SignalListItemFactory::new();
     name_factory.connect_setup(|_, obj| {
         let Some(item) = obj.downcast_ref::<ListItem>() else {
             return;
         };
         let row = GtkBox::new(Orientation::Horizontal, 8);
-        row.set_margin_top(2);
-        row.set_margin_bottom(2);
-        row.set_margin_start(4);
-        row.set_size_request(155, -1);
+        row.set_margin_top(3);
+        row.set_margin_bottom(3);
+        row.set_margin_start(6);
+        row.set_size_request(165, -1);
         let icon = Image::new();
-        icon.set_pixel_size(18);
         let lbl = Label::new(None);
         lbl.set_xalign(0.0);
         lbl.set_hexpand(true);
@@ -940,7 +1005,7 @@ fn build_details_column_view(
         };
         let entry = entry_obj.entry();
         if let Some(icon) = row.first_child().and_downcast::<Image>() {
-            icon.set_icon_name(Some(entry.category.symbolic_icon_name()));
+            apply_rich_icon_to_image(&icon, &entry, 20);
             if let Some(lbl) = icon.next_sibling().and_downcast::<Label>() {
                 let display_name = if entry.is_broken_symlink {
                     format!("{} (broken link)", entry.name)
@@ -960,23 +1025,17 @@ fn build_details_column_view(
     col_name.set_resizable(true);
     cv.append_column(&col_name);
 
-    // Column 2: Size
-    let col_size = build_text_column("Size", Align::End, false, |e| {
-        if e.is_dir {
-            "Folder".to_string()
-        } else {
-            format_bytes(e.size_bytes)
-        }
+    // Column 2: Size / Folder Item Count
+    let col_size = build_text_column("Size", Align::End, true, |e| {
+        format_folder_count_or_size(&e)
     });
-    col_size.set_fixed_width(82);
+    col_size.set_fixed_width(86);
     col_size.set_resizable(true);
     cv.append_column(&col_size);
 
     // Column 3: Type
-    let col_type = build_text_column("Type", Align::Start, true, |e| {
-        e.category.type_label().to_string()
-    });
-    col_type.set_fixed_width(98);
+    let col_type = build_text_column("Type", Align::Start, true, |e| concise_card_type_label(&e));
+    col_type.set_fixed_width(106);
     col_type.set_resizable(true);
     cv.append_column(&col_type);
 
@@ -1046,30 +1105,39 @@ fn build_icons_grid_view(
         let Some(item) = obj.downcast_ref::<ListItem>() else {
             return;
         };
-        let card = GtkBox::new(Orientation::Vertical, 4);
+        let card = GtkBox::new(Orientation::Vertical, 3);
         card.add_css_class("bx-icon-card");
         card.set_halign(Align::Center);
-        card.set_width_request(108);
+        card.set_width_request(126);
 
         let img = Image::new();
         img.set_halign(Align::Center);
+        img.set_margin_bottom(2);
 
         let pic = Picture::new();
         pic.set_can_shrink(true);
         pic.set_halign(Align::Center);
+        pic.set_margin_bottom(2);
         pic.set_visible(false);
 
-        let lbl = Label::new(None);
-        lbl.set_justify(gtk4::Justification::Center);
-        lbl.set_wrap(true);
-        lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        lbl.set_lines(2);
-        lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        lbl.set_max_width_chars(14);
+        let title_lbl = Label::new(None);
+        title_lbl.add_css_class("bx-card-title");
+        title_lbl.set_justify(gtk4::Justification::Center);
+        title_lbl.set_wrap(true);
+        title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        title_lbl.set_lines(2);
+        title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        title_lbl.set_max_width_chars(15);
+
+        let sub_lbl = Label::new(None);
+        sub_lbl.add_css_class("bx-card-sub");
+        sub_lbl.set_justify(gtk4::Justification::Center);
+        sub_lbl.set_lines(2);
 
         card.append(&img);
         card.append(&pic);
-        card.append(&lbl);
+        card.append(&title_lbl);
+        card.append(&sub_lbl);
         item.set_child(Some(&card));
     });
 
@@ -1092,19 +1160,22 @@ fn build_icons_grid_view(
         let Some(pic_w) = img_w.next_sibling() else {
             return;
         };
-        let Some(lbl_w) = pic_w.next_sibling() else {
+        let Some(title_w) = pic_w.next_sibling() else {
             return;
         };
-        let (Some(img), Some(pic), Some(lbl)) = (
+        let Some(sub_w) = title_w.next_sibling() else {
+            return;
+        };
+        let (Some(img), Some(pic), Some(title_lbl), Some(sub_lbl)) = (
             img_w.downcast::<Image>().ok(),
             pic_w.downcast::<Picture>().ok(),
-            lbl_w.downcast::<Label>().ok(),
+            title_w.downcast::<Label>().ok(),
+            sub_w.downcast::<Label>().ok(),
         ) else {
             return;
         };
 
-        img.set_icon_name(Some(entry.category.symbolic_icon_name()));
-        img.set_pixel_size(px);
+        apply_rich_icon_to_image(&img, &entry, px);
         img.set_visible(true);
 
         pic.set_size_request(px, px);
@@ -1112,31 +1183,43 @@ fn build_icons_grid_view(
         let path_str = entry.path.to_string_lossy().into_owned();
         pic.set_tooltip_text(Some(&path_str));
         card.set_tooltip_text(Some(&path_str));
-        lbl.set_text(&entry.name);
+
+        title_lbl.set_text(&entry.name);
+        let subtitle = format!(
+            "{}\n{}",
+            concise_card_type_label(&entry),
+            format_folder_count_or_size(&entry)
+        );
+        sub_lbl.set_text(&subtitle);
 
         let cfg = core.config();
-        if cfg.enable_thumbnails
-            && entry.category == EntryCategory::Image
+        let eligible_thumb = cfg.enable_thumbnails
             && !entry.is_special_file
             && !entry.is_broken_symlink
-        {
+            && (entry.category == EntryCategory::Image
+                || (cfg.enable_media_pdf_thumbnails
+                    && matches!(entry.category, EntryCategory::Pdf | EntryCategory::Video)));
+
+        if eligible_thumb {
             let weak_pic = pic.downgrade();
             let weak_img = img.downgrade();
             thumb_targets.borrow_mut().push((weak_pic, weak_img));
 
-            // Bound concurrent background thumbnail decoders to 2 threads for low-end CPUs
             if thumb_workers.load(Ordering::Relaxed) < 2 {
                 thumb_workers.fetch_add(1, Ordering::SeqCst);
                 let thumbs = core.thumbnails.clone();
                 let src_path = entry.path.clone();
+                let cat = entry.category;
                 let max_src = cfg.max_thumbnail_source_mib;
                 let max_cache = cfg.thumbnail_cache_limit_mib;
-                let edge = (px as u32).max(64);
+                let edge = (px as u32).max(96);
                 let tx = thumb_tx.clone();
                 let workers_done = thumb_workers.clone();
 
                 std::thread::spawn(move || {
-                    if let Ok(tp) = thumbs.get_or_generate(&src_path, edge, max_src, max_cache) {
+                    if let Ok(tp) = thumbs
+                        .get_or_generate_for_category(&src_path, cat, edge, max_src, max_cache)
+                    {
                         let _ = tx.send((src_path, tp));
                     }
                     workers_done.fetch_sub(1, Ordering::SeqCst);
@@ -1154,7 +1237,7 @@ fn build_icons_grid_view(
 
     let gv = GridView::new(Some(selection.clone()), Some(factory));
     gv.set_min_columns(2);
-    gv.set_max_columns(12);
+    gv.set_max_columns(14);
     gv.set_single_click_activate(click_mode == ClickActivation::SingleClick);
     gv
 }
@@ -1206,12 +1289,11 @@ fn build_compact_grid_view(selection: &MultiSelection, click_mode: ClickActivati
         let Some(item) = obj.downcast_ref::<ListItem>() else {
             return;
         };
-        let row = GtkBox::new(Orientation::Horizontal, 6);
+        let row = GtkBox::new(Orientation::Horizontal, 7);
         row.add_css_class("bx-compact-card");
-        row.set_width_request(210);
+        row.set_width_request(220);
 
         let icon = Image::new();
-        icon.set_pixel_size(18);
 
         let name_lbl = Label::new(None);
         name_lbl.set_xalign(0.0);
@@ -1256,14 +1338,9 @@ fn build_compact_grid_view(selection: &MultiSelection, click_mode: ClickActivati
             name_w.downcast::<Label>().ok(),
             size_w.downcast::<Label>().ok(),
         ) {
-            icon.set_icon_name(Some(entry.category.symbolic_icon_name()));
+            apply_rich_icon_to_image(&icon, &entry, 20);
             name_lbl.set_text(&entry.name);
-            let sz = if entry.is_dir {
-                String::new()
-            } else {
-                format_bytes(entry.size_bytes)
-            };
-            size_lbl.set_text(&sz);
+            size_lbl.set_text(&format_folder_count_or_size(&entry));
         }
     });
 
@@ -1272,11 +1349,4 @@ fn build_compact_grid_view(selection: &MultiSelection, click_mode: ClickActivati
     gv.set_max_columns(5);
     gv.set_single_click_activate(click_mode == ClickActivation::SingleClick);
     gv
-}
-
-#[allow(dead_code)]
-fn _reset_widget_box(b: &Widget) {
-    if let Some(bx) = b.downcast_ref::<GtkBox>() {
-        clear_box(bx);
-    }
 }

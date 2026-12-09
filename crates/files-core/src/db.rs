@@ -77,7 +77,28 @@ pub struct ThumbnailCacheRow {
     pub last_used_at: i64,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ItemAnnotationRow {
+    pub path: String,
+    pub tags_csv: String,
+    pub rating: u8,
+    pub comment: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedEntryRow {
+    pub path: String,
+    pub root_dir: String,
+    pub name_lower: String,
+    pub ext_lower: String,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub size_bytes: u64,
+    pub modified_epoch: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
@@ -181,11 +202,38 @@ impl Database {
                     last_used_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_thumb_last_used
-                    ON thumbnail_cache(last_used_at ASC);",
+                    ON thumbnail_cache(last_used_at ASC);
+                CREATE TABLE IF NOT EXISTS item_annotations (
+                    path TEXT PRIMARY KEY,
+                    tags_csv TEXT NOT NULL DEFAULT '',
+                    rating INTEGER NOT NULL DEFAULT 0,
+                    comment TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS search_index (
+                    path TEXT PRIMARY KEY,
+                    root_dir TEXT NOT NULL,
+                    name_lower TEXT NOT NULL,
+                    ext_lower TEXT NOT NULL,
+                    is_dir INTEGER NOT NULL DEFAULT 0,
+                    is_hidden INTEGER NOT NULL DEFAULT 0,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    modified_epoch INTEGER NOT NULL DEFAULT 0,
+                    indexed_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_search_root
+                    ON search_index(root_dir);
+                CREATE INDEX IF NOT EXISTS idx_search_name
+                    ON search_index(name_lower);",
             )?;
+            let now = now_unix_secs();
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-                params![now_unix_secs()],
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![now],
             )?;
             tx.commit()?;
             Ok(())
@@ -658,6 +706,180 @@ impl Database {
             drop(stmt);
             conn.execute("DELETE FROM thumbnail_cache", [])?;
             Ok(paths)
+        })
+    }
+
+    // --- Item Annotations (Tags, Star Rating, Comment) ---
+    pub fn get_item_annotation(&self, path: &Path) -> FilesResult<Option<ItemAnnotationRow>> {
+        let p_str = path.to_string_lossy().into_owned();
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT path, tags_csv, rating, comment, updated_at
+                     FROM item_annotations
+                     WHERE path = ?1",
+                    params![p_str],
+                    |r| {
+                        let rating_i: i64 = r.get(2)?;
+                        Ok(ItemAnnotationRow {
+                            path: r.get(0)?,
+                            tags_csv: r.get(1)?,
+                            rating: rating_i.clamp(0, 5) as u8,
+                            comment: r.get(3)?,
+                            updated_at: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    pub fn upsert_item_annotation(
+        &self,
+        path: &Path,
+        tags_csv: &str,
+        rating: u8,
+        comment: &str,
+    ) -> FilesResult<()> {
+        let p_str = path.to_string_lossy().into_owned();
+        let clean_rating = rating.min(5) as i64;
+        let clean_tags = tags_csv.trim();
+        let clean_comment = comment.trim();
+        self.with_conn(|conn| {
+            if clean_tags.is_empty() && clean_rating == 0 && clean_comment.is_empty() {
+                conn.execute(
+                    "DELETE FROM item_annotations WHERE path = ?1",
+                    params![p_str],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO item_annotations (path, tags_csv, rating, comment, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(path) DO UPDATE SET
+                       tags_csv = excluded.tags_csv,
+                       rating = excluded.rating,
+                       comment = excluded.comment,
+                       updated_at = excluded.updated_at",
+                    params![
+                        p_str,
+                        clean_tags,
+                        clean_rating,
+                        clean_comment,
+                        now_unix_secs()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    // --- On-Demand SQLite Fast Search Index Backend ---
+    pub fn replace_search_index_for_root(
+        &self,
+        root_dir: &Path,
+        entries: &[IndexedEntryRow],
+    ) -> FilesResult<usize> {
+        let root_str = root_dir.to_string_lossy().into_owned();
+        let prefix_like = format!("{}/%", root_str.trim_end_matches('/'));
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM search_index WHERE root_dir = ?1 OR path LIKE ?2",
+                params![root_str, prefix_like],
+            )?;
+            let now = now_unix_secs();
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO search_index
+                     (path, root_dir, name_lower, ext_lower, is_dir, is_hidden, size_bytes, modified_epoch, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
+                for row in entries {
+                    stmt.execute(params![
+                        row.path,
+                        row.root_dir,
+                        row.name_lower,
+                        row.ext_lower,
+                        i32::from(row.is_dir),
+                        i32::from(row.is_hidden),
+                        row.size_bytes as i64,
+                        row.modified_epoch,
+                        now,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(entries.len())
+        })
+    }
+
+    pub fn query_search_index(
+        &self,
+        root_dir: &Path,
+        name_needle_lower: &str,
+        ext_lower: Option<&str>,
+        include_hidden: bool,
+        limit: usize,
+    ) -> FilesResult<Option<Vec<PathBuf>>> {
+        let root_str = root_dir.to_string_lossy().into_owned();
+        let prefix_like = if root_str == "/" {
+            "/%".to_string()
+        } else {
+            format!("{}/%", root_str.trim_end_matches('/'))
+        };
+        self.with_conn(|conn| {
+            let has_root: i64 = conn
+                .query_row(
+                    "SELECT COUNT(1) FROM search_index WHERE root_dir = ?1 OR path LIKE ?2 LIMIT 1",
+                    params![root_str, prefix_like],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if has_root == 0 {
+                return Ok(None);
+            }
+            let needle_pattern = format!("%{}%", name_needle_lower);
+            let ext_want = ext_lower.unwrap_or("").trim().trim_start_matches('.');
+            let mut stmt = conn.prepare(
+                "SELECT path
+                 FROM search_index
+                 WHERE (root_dir = ?1 OR path LIKE ?2)
+                   AND name_lower LIKE ?3
+                   AND (?4 = '' OR ext_lower = ?4)
+                   AND (?5 = 1 OR is_hidden = 0)
+                 LIMIT ?6",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        root_str,
+                        prefix_like,
+                        needle_pattern,
+                        ext_want,
+                        i32::from(include_hidden),
+                        limit.clamp(1, 50_000) as i64
+                    ],
+                    |r| r.get::<_, String>(0).map(PathBuf::from),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some(rows))
+        })
+    }
+
+    pub fn clear_search_index(&self) -> FilesResult<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM search_index", [])?;
+            Ok(())
+        })
+    }
+
+    pub fn search_index_count(&self) -> FilesResult<usize> {
+        self.with_conn(|conn| {
+            let n: i64 = conn
+                .query_row("SELECT COUNT(1) FROM search_index", [], |r| r.get(0))
+                .unwrap_or(0);
+            Ok(n.max(0) as usize)
         })
     }
 }

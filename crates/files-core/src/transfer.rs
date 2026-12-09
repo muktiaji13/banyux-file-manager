@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use crate::archive::{create_archive, extract_archive, ArchiveFormat};
 use crate::db::Database;
 use crate::error::{FilesError, FilesResult};
 use crate::ops::{
@@ -22,6 +23,8 @@ pub enum TransferOpKind {
     Move,
     Trash,
     PermanentDelete,
+    CreateArchive(ArchiveFormat),
+    ExtractArchive,
 }
 
 impl TransferOpKind {
@@ -31,6 +34,8 @@ impl TransferOpKind {
             Self::Move => "Move",
             Self::Trash => "Move to Trash",
             Self::PermanentDelete => "Permanent Delete",
+            Self::CreateArchive(_) => "Create Archive",
+            Self::ExtractArchive => "Extract Archive",
         }
     }
 }
@@ -212,6 +217,23 @@ impl TransferQueue {
         }
 
         let outcome: FilesResult<()> = (|| {
+            if let TransferOpKind::CreateArchive(fmt) = req.kind {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FilesError::Cancelled);
+                }
+                let out_archive = req.destination_dir.as_ref().ok_or_else(|| {
+                    FilesError::InvalidInput("Archive output path is required".into())
+                })?;
+                let ar_name = out_archive
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| out_archive.display().to_string());
+                self.update_current_file(job_id, &ar_name);
+                create_archive(&req.sources, out_archive, fmt)?;
+                self.mark_item_completed(job_id, req.sources.len().max(1));
+                return Ok(());
+            }
+
             for (idx, src) in req.sources.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(FilesError::Cancelled);
@@ -258,6 +280,15 @@ impl TransferQueue {
                     TransferOpKind::PermanentDelete => {
                         delete_permanent_no_follow_symlinks(src, req.confirmed_permanent, &cancel)?;
                     }
+                    TransferOpKind::ExtractArchive => {
+                        let dst_dir = req.destination_dir.as_ref().ok_or_else(|| {
+                            FilesError::InvalidInput(
+                                "Archive extraction requires a destination folder".into(),
+                            )
+                        })?;
+                        let _ = extract_archive(src, dst_dir)?;
+                    }
+                    TransferOpKind::CreateArchive(_) => {}
                 }
                 self.mark_item_completed(job_id, idx + 1);
             }

@@ -3,7 +3,7 @@
 
 use crate::panels::clear_box;
 use crate::theme::apply_theme;
-use files_core::archive::{create_archive, extract_archive, ArchiveFormat};
+use files_core::archive::ArchiveFormat;
 use files_core::config::{
     ArchiveBackendPreference, ClickActivation, CustomActionSpec, FolderOpenBehavior, SortKey,
     SortOrder, ThemePreference, ViewMode,
@@ -13,8 +13,10 @@ use files_core::desktop::{
 };
 use files_core::fs_listing::{format_bytes, format_timestamp_local, inspect_path};
 use files_core::ops::{
-    bulk_rename_items, preview_bulk_rename, set_unix_permissions, BulkRenameMode,
+    bulk_rename_items, preview_bulk_rename, set_unix_permissions, BulkRenameMode, CollisionPolicy,
 };
+use files_core::search::rebuild_search_index_for_directory;
+use files_core::transfer::{TransferOpKind, TransferRequest};
 use files_core::FileManagerCore;
 use gtk4::prelude::*;
 use gtk4::{
@@ -497,9 +499,10 @@ pub fn show_properties_dialog(parent: &impl IsA<Window>, path: &Path, on_updated
 
 pub fn show_create_archive_dialog(
     parent: &impl IsA<Window>,
+    core: FileManagerCore,
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
-    on_done: Rc<dyn Fn()>,
+    on_enqueued: Rc<dyn Fn()>,
 ) {
     if sources.is_empty() {
         return;
@@ -533,7 +536,9 @@ pub fn show_create_archive_dialog(
     let fmt_dd = DropDown::from_strings(&[
         "ZIP (.zip)",
         "TAR.GZ (.tar.gz)",
+        "TAR.ZST Zstandard (.tar.zst)",
         "TAR.XZ (.tar.xz)",
+        "7-Zip (.7z)",
         "TAR (.tar)",
     ]);
     fmt_dd.set_selected(0);
@@ -560,18 +565,22 @@ pub fn show_create_archive_dialog(
         }
         let fmt = match fmt_dd.selected() {
             1 => ArchiveFormat::TarGz,
-            2 => ArchiveFormat::TarXz,
-            3 => ArchiveFormat::Tar,
+            2 => ArchiveFormat::TarZst,
+            3 => ArchiveFormat::TarXz,
+            4 => ArchiveFormat::SevenZip,
+            5 => ArchiveFormat::Tar,
             _ => ArchiveFormat::Zip,
         };
         let out_path = dest_dir.join(format!("{stem}.{}", fmt.extension()));
-        match create_archive(&sources, &out_path, fmt) {
-            Ok(()) => {
-                on_done();
-                w_ok.close();
-            }
-            Err(e) => err_lbl.set_text(&e.to_string()),
-        }
+        core.transfers.enqueue(TransferRequest {
+            kind: TransferOpKind::CreateArchive(fmt),
+            sources: sources.clone(),
+            destination_dir: Some(out_path),
+            collision: CollisionPolicy::Replace,
+            confirmed_permanent: false,
+        });
+        on_enqueued();
+        w_ok.close();
     });
 
     btns.append(&cancel_btn);
@@ -584,9 +593,10 @@ pub fn show_create_archive_dialog(
 
 pub fn show_extract_to_dialog(
     parent: &impl IsA<Window>,
+    core: FileManagerCore,
     archive_path: PathBuf,
     default_target_dir: PathBuf,
-    on_done: Rc<dyn Fn()>,
+    on_enqueued: Rc<dyn Fn()>,
 ) {
     show_text_prompt_dialog(
         parent,
@@ -599,9 +609,15 @@ pub fn show_extract_to_dialog(
             if !target.is_absolute() {
                 return Err("Destination path must be absolute.".into());
             }
-            extract_archive(&archive_path, &target)
-                .map(|_| on_done())
-                .map_err(|e| e.to_string())
+            core.transfers.enqueue(TransferRequest {
+                kind: TransferOpKind::ExtractArchive,
+                sources: vec![archive_path.clone()],
+                destination_dir: Some(target),
+                collision: CollisionPolicy::AutoRename,
+                confirmed_permanent: false,
+            });
+            on_enqueued();
+            Ok(())
         },
     );
 }
@@ -825,6 +841,15 @@ pub fn show_settings_window(
     let perf_box = make_settings_page();
     let thumb_cb = CheckButton::with_label("Enable lazy image thumbnail generation");
     thumb_cb.set_active(cfg.enable_thumbnails);
+    let media_pdf_thumb_cb = CheckButton::with_label(
+        "Enable PDF first-page & video frame thumbnails (pdftoppm / ffmpeg)",
+    );
+    media_pdf_thumb_cb.set_active(cfg.enable_media_pdf_thumbnails);
+    let search_idx_cb = CheckButton::with_label(
+        "Enable local SQLite fast search index cache (and plocate when installed)",
+    );
+    search_idx_cb.set_active(cfg.enable_search_index);
+
     let cache_limit_spin = SpinButton::with_range(16.0, 2048.0, 16.0);
     cache_limit_spin.set_value(cfg.thumbnail_cache_limit_mib as f64);
     let max_src_spin = SpinButton::with_range(1.0, 256.0, 2.0);
@@ -835,25 +860,54 @@ pub fn show_settings_window(
     search_cap_spin.set_value(cfg.search_max_results as f64);
 
     let cache_status = Label::new(Some(&format!(
-        "Current thumbnail cache usage: {}",
-        format_bytes(core.thumbnails.total_cached_bytes().unwrap_or(0))
+        "Thumbnail cache: {}  |  Indexed search entries: {}",
+        format_bytes(core.thumbnails.total_cached_bytes().unwrap_or(0)),
+        core.db.search_index_count().unwrap_or(0)
     )));
     cache_status.set_xalign(0.0);
     cache_status.add_css_class("bx-muted");
 
-    let clear_cache_btn = Button::with_label("Clear Thumbnail Cache Now");
+    let maint_row = GtkBox::new(Orientation::Horizontal, 8);
+    let clear_cache_btn = Button::with_label("Clear Thumbnail Cache");
     {
         let c_core = core.clone();
         let cs = cache_status.clone();
         clear_cache_btn.connect_clicked(move |_| {
             let removed = c_core.thumbnails.clear_all().unwrap_or(0);
+            let idx_cnt = c_core.db.search_index_count().unwrap_or(0);
             cs.set_text(&format!(
-                "Cleared {removed} cached thumbnail(s) (0 B used)."
+                "Cleared {removed} thumbnail(s). Indexed entries: {idx_cnt}"
             ));
         });
     }
+    let build_idx_btn = Button::with_label("Index Home Directory");
+    {
+        let c_core = core.clone();
+        let cs = cache_status.clone();
+        build_idx_btn.connect_clicked(move |_| {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let indexed =
+                rebuild_search_index_for_directory(&c_core.db, &c_core.paths.home_dir, &cancel)
+                    .unwrap_or(0);
+            cs.set_text(&format!("Indexed {indexed} entries under Home."));
+        });
+    }
+    let clear_idx_btn = Button::with_label("Clear Search Index");
+    {
+        let c_core = core.clone();
+        let cs = cache_status.clone();
+        clear_idx_btn.connect_clicked(move |_| {
+            let _ = c_core.db.clear_search_index();
+            cs.set_text("Cleared local SQLite search index (0 entries).");
+        });
+    }
+    maint_row.append(&clear_cache_btn);
+    maint_row.append(&build_idx_btn);
+    maint_row.append(&clear_idx_btn);
 
     perf_box.append(&thumb_cb);
+    perf_box.append(&media_pdf_thumb_cb);
+    perf_box.append(&search_idx_cb);
     perf_box.append(&make_labeled_row(
         "Thumbnail Cache Limit (MiB):",
         &cache_limit_spin,
@@ -868,7 +922,7 @@ pub fn show_settings_window(
     ));
     perf_box.append(&make_labeled_row("Search Result Limit:", &search_cap_spin));
     perf_box.append(&cache_status);
-    perf_box.append(&clear_cache_btn);
+    perf_box.append(&maint_row);
     notebook.append_page(&perf_box, Some(&Label::new(Some("Performance"))));
 
     // 5. Advanced Tab
@@ -980,6 +1034,8 @@ pub fn show_settings_window(
         next.confirm_trash = confirm_trash_cb.is_active();
 
         next.enable_thumbnails = thumb_cb.is_active();
+        next.enable_media_pdf_thumbnails = media_pdf_thumb_cb.is_active();
+        next.enable_search_index = search_idx_cb.is_active();
         next.thumbnail_cache_limit_mib = cache_limit_spin.value() as u32;
         next.max_thumbnail_source_mib = max_src_spin.value() as u32;
         next.max_preview_text_kib = preview_kib_spin.value() as u32;

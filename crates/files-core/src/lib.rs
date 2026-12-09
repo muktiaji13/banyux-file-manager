@@ -7,6 +7,7 @@ pub mod db;
 pub mod desktop;
 pub mod error;
 pub mod fs_listing;
+pub mod metadata;
 pub mod navigation;
 pub mod ops;
 pub mod preview;

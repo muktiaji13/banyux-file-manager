@@ -29,6 +29,7 @@ sha2 = "0.10"
 flate2 = "1.0"
 tar = "0.4"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
+xattr = "1.7"
 tempfile = "3"
 
 [profile.release]

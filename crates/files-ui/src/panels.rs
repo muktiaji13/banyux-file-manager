@@ -1,18 +1,57 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
+//
+// Right-hand Information & Preview Panel (with full-color hero icons, live Image/PDF/Video/Code
+// previews, and Dolphin-compatible `xattr` + SQLite Tags, 5-Star Rating, and Comment editor)
+// plus the asynchronous Transfer Queue popover.
 
-use files_core::fs_listing::{format_bytes, format_timestamp_local};
+use files_core::fs_listing::{
+    count_dir_items_fast, format_bytes, format_timestamp_local, EntryCategory, FileEntry,
+};
+use files_core::metadata::{read_item_annotation, write_item_annotation, ItemAnnotation};
 use files_core::preview::{build_selection_information, PreviewPayload};
 use files_core::transfer::TransferStatus;
 use files_core::FileManagerCore;
+use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Grid, Image, Label, Orientation, Picture, Popover, ProgressBar,
-    ScrolledWindow, Separator, TextView, WrapMode,
+    Align, Box as GtkBox, Button, Entry, Grid, Image, Label, Orientation, Picture, Popover,
+    ProgressBar, ScrolledWindow, Separator, TextView, WrapMode,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+pub fn make_rich_icon_image(entry: &FileEntry, pixel_size: i32) -> Image {
+    let img = Image::new();
+    apply_rich_icon_to_image(&img, entry, pixel_size);
+    img
+}
+
+pub fn apply_rich_icon_to_image(img: &Image, entry: &FileEntry, pixel_size: i32) {
+    img.set_pixel_size(pixel_size);
+    if entry.is_broken_symlink {
+        img.set_icon_name(Some("dialog-warning"));
+        return;
+    }
+    if entry.is_dir {
+        let folder_icon = match entry.name.as_str() {
+            "Desktop" => "user-desktop",
+            "Documents" => "folder-documents",
+            "Downloads" => "folder-download",
+            "Music" => "folder-music",
+            "Pictures" => "folder-pictures",
+            "Videos" => "folder-videos",
+            "Public" => "folder-publicshare",
+            "Templates" => "folder-templates",
+            _ => "folder",
+        };
+        img.set_icon_name(Some(folder_icon));
+        return;
+    }
+    let gicon = gio::content_type_get_icon(&entry.mime_type);
+    img.set_from_gicon(&gicon);
+}
 
 #[derive(Clone)]
 pub struct InfoPreviewPanel {
@@ -20,42 +59,45 @@ pub struct InfoPreviewPanel {
     preview_holder: GtkBox,
     title_lbl: Label,
     meta_grid: Grid,
+    annotations_box: GtkBox,
     last_inspected: Rc<RefCell<Option<(PathBuf, bool)>>>,
 }
 
 impl InfoPreviewPanel {
     pub fn new() -> Self {
-        let root = GtkBox::new(Orientation::Vertical, 10);
+        let root = GtkBox::new(Orientation::Vertical, 8);
         root.add_css_class("bx-info-panel");
-        root.set_width_request(270);
-
-        let heading = Label::new(Some("INFORMATION & PREVIEW"));
-        heading.add_css_class("bx-section-title");
-        heading.set_xalign(0.0);
-        root.append(&heading);
-
-        let preview_holder = GtkBox::new(Orientation::Vertical, 6);
-        preview_holder.add_css_class("bx-preview-box");
-        root.append(&preview_holder);
-
-        let title_lbl = Label::new(Some("No item selected"));
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_wrap(true);
-        title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        title_lbl.add_css_class("title-4");
-        root.append(&title_lbl);
-
-        let sep = Separator::new(Orientation::Horizontal);
-        root.append(&sep);
+        root.set_width_request(252);
 
         let scroller = ScrolledWindow::new();
         scroller.set_vexpand(true);
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
 
+        let inner = GtkBox::new(Orientation::Vertical, 10);
+
+        let preview_holder = GtkBox::new(Orientation::Vertical, 6);
+        preview_holder.add_css_class("bx-preview-box");
+        inner.append(&preview_holder);
+
+        let title_lbl = Label::new(Some("No item selected"));
+        title_lbl.set_xalign(0.5);
+        title_lbl.set_justify(gtk4::Justification::Center);
+        title_lbl.set_wrap(true);
+        title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        title_lbl.add_css_class("title-4");
+        inner.append(&title_lbl);
+
+        inner.append(&Separator::new(Orientation::Horizontal));
+
         let meta_grid = Grid::new();
         meta_grid.set_column_spacing(10);
-        meta_grid.set_row_spacing(6);
-        scroller.set_child(Some(&meta_grid));
+        meta_grid.set_row_spacing(5);
+        inner.append(&meta_grid);
+
+        let annotations_box = GtkBox::new(Orientation::Vertical, 6);
+        inner.append(&annotations_box);
+
+        scroller.set_child(Some(&inner));
         root.append(&scroller);
 
         let panel = Self {
@@ -63,9 +105,10 @@ impl InfoPreviewPanel {
             preview_holder,
             title_lbl,
             meta_grid,
+            annotations_box,
             last_inspected: Rc::new(RefCell::new(None)),
         };
-        panel.show_empty_state(None);
+        panel.show_empty_state(None, None);
         panel
     }
 
@@ -73,15 +116,16 @@ impl InfoPreviewPanel {
         *self.last_inspected.borrow_mut() = None;
     }
 
-    pub fn show_empty_state(&self, current_folder: Option<&Path>) {
+    pub fn show_empty_state(&self, core: Option<&FileManagerCore>, current_folder: Option<&Path>) {
         *self.last_inspected.borrow_mut() = None;
         clear_box(&self.preview_holder);
         clear_grid(&self.meta_grid);
+        clear_box(&self.annotations_box);
 
-        let icon = Image::from_icon_name("folder-symbolic");
-        icon.set_pixel_size(48);
-        icon.set_margin_top(8);
-        icon.set_margin_bottom(8);
+        let icon = Image::from_icon_name("folder");
+        icon.set_pixel_size(76);
+        icon.set_margin_top(6);
+        icon.set_margin_bottom(4);
         self.preview_holder.append(&icon);
 
         if let Some(dir) = current_folder {
@@ -91,10 +135,22 @@ impl InfoPreviewPanel {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| dir.display().to_string());
             self.title_lbl.set_text(&name);
-            add_meta_row(&self.meta_grid, 0, "Type", "Current Folder");
-            add_meta_row(&self.meta_grid, 1, "Location", &dir.display().to_string());
+
+            let mut row = 0;
+            add_meta_row(&self.meta_grid, row, "Type", "Folder");
+            row += 1;
+            let show_hidden = core.map(|c| c.config().show_hidden_files).unwrap_or(false);
+            if let Some(cnt) = count_dir_items_fast(dir, show_hidden) {
+                add_meta_row(&self.meta_grid, row, "Size", &format!("{cnt} items"));
+                row += 1;
+            }
+            add_meta_row(&self.meta_grid, row, "Location", &dir.display().to_string());
+
+            if let Some(c) = core {
+                self.rebuild_annotations_editor(c, dir);
+            }
         } else {
-            self.title_lbl.set_text("No item selected");
+            self.title_lbl.set_text("Workspace");
         }
     }
 
@@ -110,6 +166,7 @@ impl InfoPreviewPanel {
 
         clear_box(&self.preview_holder);
         clear_grid(&self.meta_grid);
+        clear_box(&self.annotations_box);
 
         let Some(info) = build_selection_information(
             path,
@@ -130,9 +187,9 @@ impl InfoPreviewPanel {
         let mut row = 0;
         add_meta_row(&self.meta_grid, row, "Type", entry.category.type_label());
         row += 1;
-        add_meta_row(&self.meta_grid, row, "MIME", &entry.mime_type);
-        row += 1;
         if !entry.is_dir {
+            add_meta_row(&self.meta_grid, row, "MIME", &entry.mime_type);
+            row += 1;
             add_meta_row(
                 &self.meta_grid,
                 row,
@@ -144,7 +201,21 @@ impl InfoPreviewPanel {
                 ),
             );
             row += 1;
+        } else if let Some(PreviewPayload::Directory {
+            total_items,
+            folders,
+            files,
+        }) = &info.preview
+        {
+            add_meta_row(
+                &self.meta_grid,
+                row,
+                "Size",
+                &format!("{total_items} items ({folders} folders, {files} files)"),
+            );
+            row += 1;
         }
+
         add_meta_row(
             &self.meta_grid,
             row,
@@ -152,21 +223,21 @@ impl InfoPreviewPanel {
             &format_timestamp_local(entry.modified_epoch),
         );
         row += 1;
+        if entry.accessed_epoch > 0 {
+            add_meta_row(
+                &self.meta_grid,
+                row,
+                "Accessed",
+                &format_timestamp_local(entry.accessed_epoch),
+            );
+            row += 1;
+        }
         if let Some(created) = entry.created_epoch {
             add_meta_row(
                 &self.meta_grid,
                 row,
                 "Created",
                 &format_timestamp_local(created),
-            );
-            row += 1;
-        }
-        if let Some(parent) = entry.path.parent() {
-            add_meta_row(
-                &self.meta_grid,
-                row,
-                "Location",
-                &parent.display().to_string(),
             );
             row += 1;
         }
@@ -224,14 +295,10 @@ impl InfoPreviewPanel {
                     if let Some(tp) = thumbnail_path {
                         let pic = Picture::for_filename(tp);
                         pic.set_can_shrink(true);
-                        pic.set_height_request(150);
+                        pic.set_height_request(165);
                         self.preview_holder.append(&pic);
                     } else {
-                        append_preview_icon(
-                            &self.preview_holder,
-                            "image-x-generic-symbolic",
-                            "Image preview",
-                        );
+                        append_rich_hero_icon(&self.preview_holder, entry, None);
                     }
                 }
                 PreviewPayload::Text {
@@ -291,6 +358,7 @@ impl InfoPreviewPanel {
                 PreviewPayload::Pdf {
                     version,
                     estimated_pages,
+                    thumbnail_path,
                 } => {
                     add_meta_row(
                         &self.meta_grid,
@@ -298,64 +366,184 @@ impl InfoPreviewPanel {
                         "PDF Info",
                         &format!("PDF {version} (~{estimated_pages} page(s))"),
                     );
-                    append_preview_icon(
-                        &self.preview_holder,
-                        "x-office-document-symbolic",
-                        &format!("PDF {version} Document"),
-                    );
+                    if let Some(tp) = thumbnail_path
+                        .as_ref()
+                        .filter(|_| cfg.enable_media_pdf_thumbnails)
+                    {
+                        let pic = Picture::for_filename(tp);
+                        pic.set_can_shrink(true);
+                        pic.set_height_request(175);
+                        self.preview_holder.append(&pic);
+                    } else {
+                        append_rich_hero_icon(
+                            &self.preview_holder,
+                            entry,
+                            Some(&format!("PDF {version} Document")),
+                        );
+                    }
                 }
                 PreviewPayload::Media {
                     format_summary,
                     duration_seconds,
+                    resolution,
+                    thumbnail_path,
                 } => {
-                    add_meta_row(&self.meta_grid, row, "Media", format_summary);
+                    add_meta_row(&self.meta_grid, row, "Codec", format_summary);
+                    let mut next_r = row + 1;
+                    if let Some((w, h)) = resolution {
+                        add_meta_row(
+                            &self.meta_grid,
+                            next_r,
+                            "Video Size",
+                            &format!("{w} x {h} px"),
+                        );
+                        next_r += 1;
+                    }
                     if let Some(secs) = duration_seconds {
                         add_meta_row(
                             &self.meta_grid,
-                            row + 1,
+                            next_r,
                             "Duration",
                             &format!("{}:{:02}", secs / 60, secs % 60),
                         );
                     }
-                    append_preview_icon(
-                        &self.preview_holder,
-                        entry.category.symbolic_icon_name(),
-                        format_summary,
-                    );
+                    if let Some(tp) = thumbnail_path
+                        .as_ref()
+                        .filter(|_| cfg.enable_media_pdf_thumbnails)
+                    {
+                        let pic = Picture::for_filename(tp);
+                        pic.set_can_shrink(true);
+                        pic.set_height_request(155);
+                        self.preview_holder.append(&pic);
+                    } else {
+                        append_rich_hero_icon(&self.preview_holder, entry, Some(format_summary));
+                    }
                 }
-                PreviewPayload::Directory {
-                    total_items,
-                    folders,
-                    files,
-                } => {
-                    add_meta_row(
-                        &self.meta_grid,
-                        row,
-                        "Contents",
-                        &format!("{total_items} items ({folders} folders, {files} files)"),
-                    );
-                    append_preview_icon(
+                PreviewPayload::Directory { total_items, .. } => {
+                    append_rich_hero_icon(
                         &self.preview_holder,
-                        "folder-symbolic",
-                        &format!("{total_items} item(s)"),
+                        entry,
+                        Some(&format!("{total_items} items")),
                     );
                 }
                 PreviewPayload::SpecialFileBlocked { description } => {
-                    append_preview_icon(
-                        &self.preview_holder,
-                        "drive-harddisk-symbolic",
-                        description,
-                    );
+                    append_rich_hero_icon(&self.preview_holder, entry, Some(description));
                 }
                 PreviewPayload::Unsupported { reason } => {
-                    append_preview_icon(
-                        &self.preview_holder,
-                        entry.category.symbolic_icon_name(),
-                        reason,
-                    );
+                    append_rich_hero_icon(&self.preview_holder, entry, Some(reason));
                 }
             }
+        } else {
+            append_rich_hero_icon(&self.preview_holder, entry, None);
         }
+
+        if !entry.is_special_file && !entry.is_broken_symlink && entry.trash_id.is_none() {
+            self.rebuild_annotations_editor(core, &entry.path);
+        }
+    }
+
+    fn rebuild_annotations_editor(&self, core: &FileManagerCore, target_path: &Path) {
+        clear_box(&self.annotations_box);
+        self.annotations_box
+            .append(&Separator::new(Orientation::Horizontal));
+
+        let head = Label::new(Some("TAGS, RATING & NOTES"));
+        head.add_css_class("bx-section-title");
+        head.set_xalign(0.0);
+        self.annotations_box.append(&head);
+
+        let initial = read_item_annotation(Some(&core.db), target_path);
+        let current_rating = Rc::new(Cell::new(initial.rating));
+
+        // 5-Star Rating Row (Dolphin-compatible `user.baloo.rating` + SQLite)
+        let star_row = GtkBox::new(Orientation::Horizontal, 2);
+        let star_lbl = Label::new(Some("Rating:"));
+        star_lbl.add_css_class("bx-muted");
+        star_lbl.set_margin_end(6);
+        star_row.append(&star_lbl);
+
+        let mut star_btns: Vec<Button> = Vec::with_capacity(5);
+        for s in 1..=5u8 {
+            let b = Button::with_label(if s <= initial.rating { "★" } else { "☆" });
+            b.add_css_class("bx-star-btn");
+            if s <= initial.rating {
+                b.add_css_class("star-on");
+            }
+            star_row.append(&b);
+            star_btns.push(b);
+        }
+
+        let tags_entry = Entry::new();
+        tags_entry.set_placeholder_text(Some("Tags (comma-separated, e.g. work, urgent)"));
+        tags_entry.set_text(&initial.tags_csv());
+
+        let comment_entry = Entry::new();
+        comment_entry.set_placeholder_text(Some("Comment / note..."));
+        comment_entry.set_text(&initial.comment);
+
+        let save_annotation: Rc<dyn Fn()> = {
+            let db = core.db.clone();
+            let p = target_path.to_path_buf();
+            let rating_cell = current_rating.clone();
+            let t_ent = tags_entry.clone();
+            let c_ent = comment_entry.clone();
+            Rc::new(move || {
+                let ann = ItemAnnotation {
+                    tags: ItemAnnotation::parse_tags_csv(&t_ent.text()),
+                    rating: rating_cell.get(),
+                    comment: c_ent.text().to_string(),
+                };
+                let _ = write_item_annotation(&db, &p, &ann);
+            })
+        };
+
+        let btns_rc = Rc::new(star_btns);
+        for idx in 0..5usize {
+            let star_val = (idx + 1) as u8;
+            let rating_cell = current_rating.clone();
+            let all_btns = btns_rc.clone();
+            let save_cb = save_annotation.clone();
+            btns_rc[idx].connect_clicked(move |_| {
+                // Clicking the same star level toggles back to 0 (unrated)
+                let next = if rating_cell.get() == star_val {
+                    0
+                } else {
+                    star_val
+                };
+                rating_cell.set(next);
+                for (i, btn) in all_btns.iter().enumerate() {
+                    if (i as u8) < next {
+                        btn.set_label("★");
+                        btn.add_css_class("star-on");
+                    } else {
+                        btn.set_label("☆");
+                        btn.remove_css_class("star-on");
+                    }
+                }
+                save_cb();
+            });
+        }
+
+        {
+            let save_cb = save_annotation.clone();
+            tags_entry.connect_activate(move |_| save_cb());
+        }
+        {
+            let save_cb = save_annotation.clone();
+            comment_entry.connect_activate(move |_| save_cb());
+        }
+
+        let save_btn = Button::with_label("Save Metadata");
+        save_btn.set_halign(Align::End);
+        {
+            let save_cb = save_annotation;
+            save_btn.connect_clicked(move |_| save_cb());
+        }
+
+        self.annotations_box.append(&star_row);
+        self.annotations_box.append(&tags_entry);
+        self.annotations_box.append(&comment_entry);
+        self.annotations_box.append(&save_btn);
     }
 }
 
@@ -365,22 +553,24 @@ impl Default for InfoPreviewPanel {
     }
 }
 
-fn append_preview_icon(holder: &GtkBox, icon_name: &str, caption: &str) {
-    let icon = Image::from_icon_name(icon_name);
-    icon.set_pixel_size(44);
+fn append_rich_hero_icon(holder: &GtkBox, entry: &FileEntry, caption: Option<&str>) {
+    let icon = make_rich_icon_image(entry, 76);
     icon.set_margin_top(6);
+    icon.set_margin_bottom(2);
     holder.append(&icon);
-    let lbl = Label::new(Some(caption));
-    lbl.add_css_class("bx-muted");
-    lbl.set_wrap(true);
-    lbl.set_justify(gtk4::Justification::Center);
-    holder.append(&lbl);
+    if let Some(cap) = caption {
+        let lbl = Label::new(Some(cap));
+        lbl.add_css_class("bx-muted");
+        lbl.set_wrap(true);
+        lbl.set_justify(gtk4::Justification::Center);
+        holder.append(&lbl);
+    }
 }
 
 fn add_meta_row(grid: &Grid, row: i32, key: &str, val: &str) {
     let k = Label::new(Some(key));
     k.add_css_class("bx-muted");
-    k.set_xalign(0.0);
+    k.set_xalign(1.0);
     k.set_valign(Align::Start);
 
     let v = Label::new(Some(val));
@@ -575,4 +765,9 @@ fn clear_grid(grid: &Grid) {
     while let Some(child) = grid.first_child() {
         grid.remove(&child);
     }
+}
+
+#[allow(dead_code)]
+fn _cat_ref(c: EntryCategory) -> &'static str {
+    c.themed_icon_name()
 }

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
+//
+// Safe bounded preview & metadata inspector supporting Images, Text/Code,
+// PDF documents (header + rendered Page 1 thumbnail), Video/Audio (`ffprobe`
+// codec/duration/resolution + video frame thumbnail), Archives, and Directories.
+// Refuses FIFO/device/socket nodes before `open()`.
 
 use crate::archive::{preview_archive, ArchiveManifest};
 use crate::fs_listing::{inspect_path, EntryCategory, FileEntry};
@@ -8,6 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone)]
 pub enum PreviewPayload {
@@ -32,10 +38,13 @@ pub enum PreviewPayload {
     Pdf {
         version: String,
         estimated_pages: usize,
+        thumbnail_path: Option<PathBuf>,
     },
     Media {
         format_summary: String,
         duration_seconds: Option<u64>,
+        resolution: Option<(u32, u32)>,
+        thumbnail_path: Option<PathBuf>,
     },
     Archive(ArchiveManifest),
     Unsupported {
@@ -133,8 +142,20 @@ pub fn generate_safe_preview(
                 reason: err.to_string(),
             },
         },
-        EntryCategory::Pdf => preview_pdf_header(&entry.path),
-        EntryCategory::Audio | EntryCategory::Video => preview_media_header(entry),
+        EntryCategory::Pdf => preview_pdf(
+            &entry.path,
+            enable_thumbnails,
+            max_thumb_source_mib,
+            cache_limit_mib,
+            thumb_cache,
+        ),
+        EntryCategory::Audio | EntryCategory::Video => preview_media(
+            entry,
+            enable_thumbnails,
+            max_thumb_source_mib,
+            cache_limit_mib,
+            thumb_cache,
+        ),
         EntryCategory::TextCode | EntryCategory::RegularFile | EntryCategory::Executable => {
             preview_bounded_text(&entry.path, max_text_kib)
         }
@@ -160,8 +181,14 @@ fn preview_image(
     };
     let thumb_opt = if enable_thumbnails {
         thumb_cache.and_then(|tc| {
-            tc.get_or_generate(path, 160, max_thumb_source_mib, cache_limit_mib)
-                .ok()
+            tc.get_or_generate_for_category(
+                path,
+                EntryCategory::Image,
+                220,
+                max_thumb_source_mib,
+                cache_limit_mib,
+            )
+            .ok()
         })
     } else {
         None
@@ -220,7 +247,13 @@ fn preview_bounded_text(path: &Path, max_text_kib: u32) -> PreviewPayload {
     }
 }
 
-fn preview_pdf_header(path: &Path) -> PreviewPayload {
+fn preview_pdf(
+    path: &Path,
+    enable_thumbnails: bool,
+    max_thumb_source_mib: u32,
+    cache_limit_mib: u32,
+    thumb_cache: Option<&ThumbnailCache>,
+) -> PreviewPayload {
     let Ok(mut file) = File::open(path) else {
         return PreviewPayload::Unsupported {
             reason: "Cannot open PDF".into(),
@@ -242,39 +275,165 @@ fn preview_pdf_header(path: &Path) -> PreviewPayload {
     let pages_catalog =
         text_lossy.matches("/Type /Pages").count() + text_lossy.matches("/Type/Pages").count();
     let estimated_pages = page_markers.saturating_sub(pages_catalog).max(1);
+
+    let thumbnail_path = if enable_thumbnails {
+        thumb_cache.and_then(|tc| {
+            tc.get_or_generate_for_category(
+                path,
+                EntryCategory::Pdf,
+                220,
+                max_thumb_source_mib,
+                cache_limit_mib,
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
+
     PreviewPayload::Pdf {
         version,
         estimated_pages,
+        thumbnail_path,
     }
 }
 
-fn preview_media_header(entry: &FileEntry) -> PreviewPayload {
-    let Ok(mut file) = File::open(&entry.path) else {
-        return PreviewPayload::Unsupported {
-            reason: "Cannot open media file".into(),
-        };
-    };
-    let mut hdr = [0u8; 64];
-    let n = file.read(&mut hdr).unwrap_or(0);
+fn find_ffprobe() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join("ffprobe");
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
+}
 
-    // Safe RIFF/WAVE header duration probe
-    if n >= 44 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE" {
-        let channels = u16::from_le_bytes([hdr[22], hdr[23]]);
-        let sample_rate = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-        let byte_rate = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
-        let dur = if byte_rate > 0 {
-            Some(entry.size_bytes / (byte_rate as u64))
-        } else {
-            None
-        };
+type MediaProbeTuple = (String, Option<u64>, Option<(u32, u32)>);
+
+fn probe_media_with_ffprobe(path: &Path) -> Option<MediaProbeTuple> {
+    let bin = find_ffprobe()?;
+    let out = Command::new(bin)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let duration_seconds = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|secs| secs.round().max(0.0) as u64);
+
+    let mut codecs = Vec::new();
+    let mut resolution = None;
+    let mut audio_extra = None;
+
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for st in streams {
+            let ctype = st.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+            let cname = st
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if !cname.is_empty() && !codecs.contains(&cname) {
+                codecs.push(cname);
+            }
+            if ctype == "video" && resolution.is_none() {
+                let w = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let h = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                if w > 0 && h > 0 {
+                    resolution = Some((w, h));
+                }
+            } else if ctype == "audio" && audio_extra.is_none() {
+                let sr = st.get("sample_rate").and_then(|v| v.as_str()).unwrap_or("");
+                let ch = st.get("channels").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !sr.is_empty() && ch > 0 {
+                    audio_extra = Some(format!("{sr} Hz, {ch} ch"));
+                }
+            }
+        }
+    }
+
+    if codecs.is_empty() {
+        return None;
+    }
+    let mut summary = codecs.join(" / ");
+    if let Some(extra) = audio_extra {
+        if resolution.is_none() {
+            summary.push_str(&format!(" ({extra})"));
+        }
+    }
+    Some((summary, duration_seconds, resolution))
+}
+
+fn preview_media(
+    entry: &FileEntry,
+    enable_thumbnails: bool,
+    max_thumb_source_mib: u32,
+    cache_limit_mib: u32,
+    thumb_cache: Option<&ThumbnailCache>,
+) -> PreviewPayload {
+    let thumbnail_path = if enable_thumbnails && entry.category == EntryCategory::Video {
+        thumb_cache.and_then(|tc| {
+            tc.get_or_generate_for_category(
+                &entry.path,
+                EntryCategory::Video,
+                220,
+                max_thumb_source_mib,
+                cache_limit_mib,
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
+
+    if let Some((summary, dur, res)) = probe_media_with_ffprobe(&entry.path) {
         return PreviewPayload::Media {
-            format_summary: format!("WAV PCM ({sample_rate} Hz, {channels} ch)"),
+            format_summary: summary,
             duration_seconds: dur,
+            resolution: res,
+            thumbnail_path,
         };
+    }
+
+    if let Ok(mut file) = File::open(&entry.path) {
+        let mut hdr = [0u8; 64];
+        let n = file.read(&mut hdr).unwrap_or(0);
+        if n >= 44 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE" {
+            let channels = u16::from_le_bytes([hdr[22], hdr[23]]);
+            let sample_rate = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+            let byte_rate = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+            let dur = (byte_rate > 0).then(|| entry.size_bytes / (byte_rate as u64));
+            return PreviewPayload::Media {
+                format_summary: format!("WAV PCM ({sample_rate} Hz, {channels} ch)"),
+                duration_seconds: dur,
+                resolution: None,
+                thumbnail_path: None,
+            };
+        }
     }
 
     PreviewPayload::Media {
         format_summary: format!("{} ({})", entry.category.type_label(), entry.mime_type),
         duration_seconds: None,
+        resolution: None,
+        thumbnail_path,
     }
 }
