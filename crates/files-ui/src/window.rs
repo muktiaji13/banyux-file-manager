@@ -96,6 +96,7 @@ struct WindowState {
     seg_details_btn: Button,
     btn_split: Button,
     btn_transfers: Button,
+    btn_info: Button,
     btn_menu: Button,
     menu_popover: RefCell<Option<Popover>>,
     transfer_popover: RefCell<Option<Popover>>,
@@ -320,15 +321,22 @@ impl BanyuxFilesWindow {
         workspace_row.set_hexpand(true);
         workspace_row.set_vexpand(true);
 
-        // Left Sidebar (`194px` Dolphin-proportioned width)
+        // Left Sidebar (`154px` fixed Dolphin-proportioned width, zero horizontal expansion)
         let sidebar_scroll = ScrolledWindow::new();
-        sidebar_scroll.set_width_request(194);
+        sidebar_scroll.set_width_request(154);
+        sidebar_scroll.set_min_content_width(154);
+        sidebar_scroll.set_max_content_width(154);
+        sidebar_scroll.set_propagate_natural_width(false);
+        sidebar_scroll.set_hexpand(false);
+        sidebar_scroll.set_hexpand_set(true);
         sidebar_scroll.set_vexpand(true);
-        sidebar_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+        sidebar_scroll.set_policy(PolicyType::Automatic, PolicyType::Automatic);
         sidebar_scroll.set_visible(cfg.show_sidebar);
 
-        let sidebar_vbox = GtkBox::new(Orientation::Vertical, 3);
+        let sidebar_vbox = GtkBox::new(Orientation::Vertical, 1);
         sidebar_vbox.add_css_class("bx-sidebar");
+        sidebar_vbox.set_hexpand(false);
+        sidebar_vbox.set_hexpand_set(true);
 
         let places_title = Label::new(Some("Places"));
         places_title.add_css_class("bx-section-title");
@@ -360,7 +368,7 @@ impl BanyuxFilesWindow {
         let dev_title = Label::new(Some("Devices"));
         dev_title.add_css_class("bx-section-title");
         dev_title.set_xalign(0.0);
-        let devices_box = GtkBox::new(Orientation::Vertical, 3);
+        let devices_box = GtkBox::new(Orientation::Vertical, 2);
 
         sidebar_vbox.append(&places_title);
         sidebar_vbox.append(&places_box);
@@ -378,6 +386,7 @@ impl BanyuxFilesWindow {
         // Center Column: Docked Tab Strip + Collapsible Search Bar + Dual-Pane File Canvas
         let center_vbox = GtkBox::new(Orientation::Vertical, 0);
         center_vbox.set_hexpand(true);
+        center_vbox.set_hexpand_set(true);
         center_vbox.set_vexpand(true);
 
         let tab_strip = GtkBox::new(Orientation::Horizontal, 4);
@@ -479,15 +488,19 @@ impl BanyuxFilesWindow {
         // Dual-Pane File Canvas
         let split_paned = Paned::new(Orientation::Horizontal);
         split_paned.set_hexpand(true);
+        split_paned.set_hexpand_set(true);
         split_paned.set_vexpand(true);
         split_paned.set_wide_handle(true);
         center_vbox.append(&split_paned);
 
         workspace_row.append(&center_vbox);
 
-        // Right Column: Information & Preview + Metadata Panel
+        // Right Column: On-Demand Information & Preview + Metadata Panel (`212px` fixed Dolphin width)
         let info_panel = InfoPreviewPanel::new();
         info_panel.root.set_visible(cfg.show_info_panel);
+        if cfg.show_info_panel {
+            btn_info.add_css_class("bx-primary-btn");
+        }
         workspace_row.append(&info_panel.root);
 
         root_vbox.append(&workspace_row);
@@ -538,6 +551,7 @@ impl BanyuxFilesWindow {
             seg_details_btn,
             btn_split,
             btn_transfers,
+            btn_info: btn_info.clone(),
             btn_menu,
             menu_popover: RefCell::new(None),
             transfer_popover: RefCell::new(None),
@@ -3376,10 +3390,13 @@ impl BanyuxFilesWindow {
     }
 
     fn toggle_info_panel(&self) {
-        let mut cfg = self.inner.core.config();
-        cfg.show_info_panel = !cfg.show_info_panel;
-        let _ = self.inner.core.update_config(cfg.clone());
-        self.inner.info_panel.root.set_visible(cfg.show_info_panel);
+        let next = !self.inner.info_panel.root.is_visible();
+        self.inner.info_panel.root.set_visible(next);
+        if next {
+            self.inner.btn_info.add_css_class("bx-primary-btn");
+        } else {
+            self.inner.btn_info.remove_css_class("bx-primary-btn");
+        }
     }
 
     fn toggle_hidden_files(&self) {
@@ -3420,6 +3437,11 @@ impl BanyuxFilesWindow {
         self.inner.sidebar_scroll.set_visible(cfg.show_sidebar);
         self.inner.toolbar_box.set_visible(cfg.show_toolbar);
         self.inner.info_panel.root.set_visible(cfg.show_info_panel);
+        if cfg.show_info_panel {
+            self.inner.btn_info.add_css_class("bx-primary-btn");
+        } else {
+            self.inner.btn_info.remove_css_class("bx-primary-btn");
+        }
         self.inner.info_panel.invalidate_cache();
         self.inner
             .search_index_cb
@@ -3587,12 +3609,13 @@ impl BanyuxFilesWindow {
 fn build_sidebar_row_button(icon_name: &str, label: &str) -> Button {
     let btn = Button::new();
     btn.add_css_class("bx-place-row");
-    let row = GtkBox::new(Orientation::Horizontal, 8);
+    let row = GtkBox::new(Orientation::Horizontal, 6);
     let icon = Image::from_icon_name(icon_name);
     icon.set_pixel_size(16);
     let lbl = Label::new(Some(label));
     lbl.set_xalign(0.0);
-    lbl.set_hexpand(true);
+    lbl.set_width_chars(1);
+    lbl.set_max_width_chars(14);
     lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     row.append(&icon);
     row.append(&lbl);

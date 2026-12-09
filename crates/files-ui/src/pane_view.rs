@@ -113,6 +113,7 @@ impl FilePaneView {
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.add_css_class("bx-pane-frame");
         root.set_hexpand(true);
+        root.set_hexpand_set(true);
         root.set_vexpand(true);
 
         // Split-view pane header (shown only when split view is active)
@@ -1347,7 +1348,7 @@ fn build_icons_grid_view(
         };
         let entry = entry_obj.entry();
         let px = icon_size_px.get() as i32;
-        card.set_width_request((px + 58).clamp(104, 192));
+        card.set_width_request((px + 42).clamp(96, 176));
 
         let Some(img_w) = card.first_child() else {
             return;

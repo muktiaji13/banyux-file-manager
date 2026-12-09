@@ -794,7 +794,7 @@ pub fn show_settings_window(
     toolbar_cb.set_active(cfg.show_toolbar);
     let preview_cb = CheckButton::with_label("Enable inline file preview inside Information panel");
     preview_cb.set_active(cfg.show_preview_panel);
-    let info_cb = CheckButton::with_label("Show Information & Preview right panel");
+    let info_cb = CheckButton::with_label("Auto-open Information & Preview right panel on startup");
     info_cb.set_active(cfg.show_info_panel);
 
     app_box.append(&make_labeled_row("Color Theme:", &theme_dd));

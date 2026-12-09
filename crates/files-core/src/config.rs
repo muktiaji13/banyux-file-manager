@@ -185,7 +185,7 @@ impl Default for AppConfig {
             show_sidebar: true,
             show_toolbar: true,
             show_preview_panel: true,
-            show_info_panel: true,
+            show_info_panel: false,
             click_activation: ClickActivation::DoubleClick,
             show_hidden_files: false,
             confirm_trash: false,

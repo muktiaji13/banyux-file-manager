@@ -368,7 +368,53 @@ fn run_real_widget_clicks_after_activate_drop(core: &FileManagerCore, workspace:
                 "Clicking '+' Zoom In button must increase icon size"
             );
 
-            // 10. Clicking a 5-Star Rating button in InfoPreviewPanel must persist metadata!
+            // 10. Panel default visibility, Dolphin-slim widths, & Empty Folder (`Desktop`) stability!
+            let sidebar_box =
+                find_widget_with_css(&gtk_win, "bx-sidebar").expect("find bx-sidebar");
+            let sidebar_scroll = sidebar_box.parent().expect("sidebar scroller");
+            assert!(
+                sidebar_scroll.is_visible(),
+                "Left Places sidebar must auto-open on startup"
+            );
+
+            let info_panel_root =
+                find_widget_with_css(&gtk_win, "bx-info-panel").expect("find bx-info-panel");
+            assert!(
+                !info_panel_root.is_visible(),
+                "Right Information & Preview panel must NOT auto-open on startup (only open on demand)"
+            );
+
+            let sidebar_w_populated = sidebar_scroll.width();
+            assert!(
+                sidebar_w_populated > 120 && sidebar_w_populated <= 172,
+                "Left sidebar is too wide ({sidebar_w_populated}px); must stay Dolphin-slim (<=172px)"
+            );
+
+            let pane_frame =
+                find_widget_with_css(&gtk_win, "bx-pane-frame").expect("find bx-pane-frame");
+            let center_w_no_info = pane_frame.width();
+            assert!(
+                center_w_no_info >= 1060,
+                "Center file canvas must take full remaining width ({center_w_no_info}px < 1060px)"
+            );
+
+            // Toggle Right Info Panel OPEN via 'i' button ("Toggle Information & Preview Panel")
+            let info_toggle_btn =
+                find_button_by_tooltip(&gtk_win, "Toggle Information & Preview Panel")
+                    .expect("find Info Panel toggle button");
+            info_toggle_btn.emit_clicked();
+            pump_events_for(50);
+            assert!(
+                info_panel_root.is_visible(),
+                "Clicking 'i' button must open Right Information & Preview panel on demand"
+            );
+            let info_w_populated = info_panel_root.width();
+            assert!(
+                info_w_populated > 150 && info_w_populated <= 232,
+                "Right Info Panel is too wide ({info_w_populated}px); must stay Dolphin-slim (<=232px)"
+            );
+
+            // Clicking a 5-Star Rating button in InfoPreviewPanel while open must persist metadata!
             let mut all_widgets = Vec::new();
             collect_widgets(gtk_win.upcast_ref::<Widget>(), &mut all_widgets);
             let star_btns: Vec<Button> = all_widgets
@@ -392,6 +438,34 @@ fn run_real_widget_clicks_after_activate_drop(core: &FileManagerCore, workspace:
                 saved_ann.rating, 4,
                 "Clicking 4th star must persist rating=4 to xattr/SQLite"
             );
+
+            // Navigate to completely EMPTY `Desktop` folder: left & right panels MUST NOT balloon
+            // and center file canvas MUST NOT shrink!
+            let desktop_place_btn =
+                find_button_by_label(&gtk_win, "Desktop").expect("find sidebar Desktop button");
+            desktop_place_btn.emit_clicked();
+            pump_events_for(60);
+
+            let sidebar_w_empty = sidebar_scroll.width();
+            let info_w_empty = info_panel_root.width();
+            let center_w_empty = pane_frame.width();
+            assert!(
+                (sidebar_w_empty - sidebar_w_populated).abs() <= 4 && sidebar_w_empty <= 172,
+                "Left sidebar ballooned in empty Desktop folder ({sidebar_w_populated}px -> {sidebar_w_empty}px)"
+            );
+            assert!(
+                (info_w_empty - info_w_populated).abs() <= 4 && info_w_empty <= 232,
+                "Right info panel ballooned in empty Desktop folder ({info_w_populated}px -> {info_w_empty}px)"
+            );
+            assert!(
+                center_w_empty >= 850,
+                "Center file canvas shrank in empty Desktop folder ({center_w_empty}px < 850px)"
+            );
+
+            // Close Right Info Panel again via 'i' button
+            info_toggle_btn.emit_clicked();
+            pump_events_for(30);
+            assert!(!info_panel_root.is_visible());
 
             // 11. Clicking "+" New Tab button and "Close Tab" button must manage tabs live!
             let new_tab_btn =
@@ -438,8 +512,10 @@ fn main() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
+    let empty_desktop = home.join("Desktop");
     let workspace = home.join("Workspace");
     let sub_docs = workspace.join("Documents");
+    fs::create_dir_all(&empty_desktop).expect("create empty Desktop");
     fs::create_dir_all(&sub_docs).expect("create_dir_all");
     fs::write(
         workspace.join("notes.txt"),
@@ -467,6 +543,13 @@ fn main() {
     let core = FileManagerCore::initialize(paths).expect("init core");
 
     run_programmatic_api_suite(&core, &workspace, &sub_docs);
+
+    let dark_css = files_ui::theme::build_stylesheet(files_core::config::ThemePreference::Dark);
+    assert!(
+        dark_css.contains("scrollbar") && dark_css.contains("slider"),
+        "Theme stylesheet must include blue scrollbar slider styling"
+    );
+
     run_real_widget_clicks_after_activate_drop(&core, &workspace);
 
     let persisted_tabs = core.db.load_tab_session().expect("load_tab_session");

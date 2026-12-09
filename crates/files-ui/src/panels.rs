@@ -65,17 +65,26 @@ pub struct InfoPreviewPanel {
 
 impl InfoPreviewPanel {
     pub fn new() -> Self {
-        let root = GtkBox::new(Orientation::Vertical, 8);
+        let root = GtkBox::new(Orientation::Vertical, 6);
         root.add_css_class("bx-info-panel");
-        root.set_width_request(252);
+        root.set_width_request(212);
+        root.set_hexpand(false);
+        root.set_hexpand_set(true);
 
         let scroller = ScrolledWindow::new();
         scroller.set_vexpand(true);
-        scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroller.set_hexpand(false);
+        scroller.set_hexpand_set(true);
+        scroller.set_min_content_width(192);
+        scroller.set_max_content_width(192);
+        scroller.set_propagate_natural_width(false);
+        scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
 
-        let inner = GtkBox::new(Orientation::Vertical, 10);
+        let inner = GtkBox::new(Orientation::Vertical, 8);
+        inner.set_hexpand(false);
+        inner.set_hexpand_set(true);
 
-        let preview_holder = GtkBox::new(Orientation::Vertical, 6);
+        let preview_holder = GtkBox::new(Orientation::Vertical, 4);
         preview_holder.add_css_class("bx-preview-box");
         inner.append(&preview_holder);
 
@@ -84,17 +93,23 @@ impl InfoPreviewPanel {
         title_lbl.set_justify(gtk4::Justification::Center);
         title_lbl.set_wrap(true);
         title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        title_lbl.set_width_chars(1);
+        title_lbl.set_max_width_chars(18);
         title_lbl.add_css_class("title-4");
         inner.append(&title_lbl);
 
         inner.append(&Separator::new(Orientation::Horizontal));
 
         let meta_grid = Grid::new();
-        meta_grid.set_column_spacing(10);
-        meta_grid.set_row_spacing(5);
+        meta_grid.set_column_spacing(8);
+        meta_grid.set_row_spacing(4);
+        meta_grid.set_hexpand(false);
+        meta_grid.set_hexpand_set(true);
         inner.append(&meta_grid);
 
-        let annotations_box = GtkBox::new(Orientation::Vertical, 6);
+        let annotations_box = GtkBox::new(Orientation::Vertical, 5);
+        annotations_box.set_hexpand(false);
+        annotations_box.set_hexpand_set(true);
         inner.append(&annotations_box);
 
         scroller.set_child(Some(&inner));
@@ -123,9 +138,9 @@ impl InfoPreviewPanel {
         clear_box(&self.annotations_box);
 
         let icon = Image::from_icon_name("folder");
-        icon.set_pixel_size(76);
-        icon.set_margin_top(6);
-        icon.set_margin_bottom(4);
+        icon.set_pixel_size(60);
+        icon.set_margin_top(4);
+        icon.set_margin_bottom(2);
         self.preview_holder.append(&icon);
 
         if let Some(dir) = current_folder {
@@ -474,11 +489,15 @@ impl InfoPreviewPanel {
         }
 
         let tags_entry = Entry::new();
-        tags_entry.set_placeholder_text(Some("Tags (comma-separated, e.g. work, urgent)"));
+        tags_entry.set_width_chars(8);
+        tags_entry.set_max_width_chars(16);
+        tags_entry.set_placeholder_text(Some("Tags (work, urgent)"));
         tags_entry.set_text(&initial.tags_csv());
 
         let comment_entry = Entry::new();
-        comment_entry.set_placeholder_text(Some("Comment / note..."));
+        comment_entry.set_width_chars(8);
+        comment_entry.set_max_width_chars(16);
+        comment_entry.set_placeholder_text(Some("Add note..."));
         comment_entry.set_text(&initial.comment);
 
         let save_annotation: Rc<dyn Fn()> = {
@@ -554,14 +573,16 @@ impl Default for InfoPreviewPanel {
 }
 
 fn append_rich_hero_icon(holder: &GtkBox, entry: &FileEntry, caption: Option<&str>) {
-    let icon = make_rich_icon_image(entry, 76);
-    icon.set_margin_top(6);
+    let icon = make_rich_icon_image(entry, 60);
+    icon.set_margin_top(4);
     icon.set_margin_bottom(2);
     holder.append(&icon);
     if let Some(cap) = caption {
         let lbl = Label::new(Some(cap));
         lbl.add_css_class("bx-muted");
         lbl.set_wrap(true);
+        lbl.set_width_chars(1);
+        lbl.set_max_width_chars(18);
         lbl.set_justify(gtk4::Justification::Center);
         holder.append(&lbl);
     }
@@ -575,9 +596,10 @@ fn add_meta_row(grid: &Grid, row: i32, key: &str, val: &str) {
 
     let v = Label::new(Some(val));
     v.set_xalign(0.0);
-    v.set_hexpand(true);
     v.set_wrap(true);
     v.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    v.set_width_chars(1);
+    v.set_max_width_chars(17);
     v.set_selectable(true);
 
     grid.attach(&k, 0, row, 1, 1);

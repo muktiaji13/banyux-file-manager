@@ -238,54 +238,60 @@ button.bx-danger-btn:hover {
 .bx-sidebar {
   background-color: @bg_toolbar;
   border-right: 1px solid @border_subtle;
-  padding: 6px 6px 10px 6px;
+  padding: 4px 5px 8px 5px;
+}
+
+.bx-sidebar button.bx-tab-btn {
+  min-width: 18px;
+  min-height: 18px;
+  padding: 1px 2px;
 }
 
 .bx-section-title {
   color: @fg_muted;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.6px;
-  padding: 6px 8px 2px 8px;
+  letter-spacing: 0.5px;
+  padding: 5px 6px 1px 6px;
 }
 
 button.bx-place-row {
   background-image: none;
   background-color: transparent;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  padding: 4px 8px;
-  min-height: 26px;
+  border: none;
+  box-shadow: none;
+  border-radius: 5px;
+  padding: 2px 6px;
+  min-height: 22px;
   color: @fg_secondary;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
 }
 
 button.bx-place-row:hover {
-  background-color: @bg_elevated;
+  background-color: alpha(@bg_elevated, 0.72);
   color: @fg_primary;
 }
 
 button.bx-place-row.active-place {
   background-color: @accent_soft;
-  border-color: alpha(@accent_border, 0.34);
   color: @accent_text;
   font-weight: 600;
 }
 
 .bx-device-card {
-  padding: 2px 4px 5px 4px;
-  border-radius: 6px;
+  padding: 1px 2px 3px 2px;
+  border-radius: 5px;
 }
 
 progressbar.bx-device-meter trough {
-  min-height: 4px;
+  min-height: 3px;
   border-radius: 2px;
   background-color: alpha(@border_strong, 0.55);
 }
 
 progressbar.bx-device-meter progress {
-  min-height: 4px;
+  min-height: 3px;
   border-radius: 2px;
   background-color: @accent_border;
 }
@@ -329,14 +335,15 @@ progressbar.bx-device-meter progress {
 .bx-info-panel {
   background-color: @bg_toolbar;
   border-left: 1px solid @border_subtle;
-  padding: 10px 12px;
+  padding: 7px 8px;
+  font-size: 11.5px;
 }
 
 .bx-preview-box {
-  background-color: alpha(@bg_chrome, 0.55);
+  background-color: alpha(@bg_chrome, 0.48);
   border: 1px solid @border_subtle;
-  border-radius: 10px;
-  padding: 10px;
+  border-radius: 8px;
+  padding: 6px;
 }
 
 .bx-statusbar {
@@ -479,6 +486,49 @@ entry {
   border: 1px solid @border_strong;
   border-radius: 7px;
   min-height: 26px;
+}
+
+/* Cobalt Blue Scrollbars (vertical & horizontal) */
+scrollbar {
+  background-image: none;
+  background-color: transparent;
+  border: none;
+}
+
+scrollbar trough,
+scrollbar > range > trough {
+  background-image: none;
+  background-color: alpha(@bg_chrome, 0.36);
+  border-radius: 999px;
+  border: none;
+  margin: 2px;
+}
+
+scrollbar slider,
+scrollbar > range > trough > slider {
+  background-image: none;
+  background-color: alpha(@accent_border, 0.78);
+  border-radius: 999px;
+  border: none;
+  min-width: 7px;
+  min-height: 30px;
+  margin: 1px;
+}
+
+scrollbar.horizontal slider,
+scrollbar.horizontal > range > trough > slider {
+  min-width: 30px;
+  min-height: 7px;
+}
+
+scrollbar slider:hover,
+scrollbar > range > trough > slider:hover {
+  background-color: @accent_border;
+}
+
+scrollbar slider:active,
+scrollbar > range > trough > slider:active {
+  background-color: @accent_primary;
 }
 "#;
 
