@@ -10,7 +10,7 @@
 use crate::item_object::FileEntryObject;
 use crate::panels::apply_rich_icon_to_image;
 use files_core::archive::detect_archive_format;
-use files_core::config::{ClickActivation, CustomActionSpec, ViewMode};
+use files_core::config::{ClickActivation, CustomActionSpec, SortKey, SortOrder, ViewMode};
 use files_core::fs_listing::{format_bytes, format_timestamp_local, EntryCategory, FileEntry};
 use files_core::navigation::VirtualLocation;
 use files_core::FileManagerCore;
@@ -19,9 +19,10 @@ use gtk4::gio;
 use gtk4::glib::{self, WeakRef};
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, ColumnView, ColumnViewColumn, DragSource, DropTarget,
-    GestureClick, GridView, Image, Label, ListItem, MultiSelection, Orientation, Picture,
-    PolicyType, Popover, ScrolledWindow, Separator, SignalListItemFactory, Stack,
+    Align, Box as GtkBox, Button, ColumnView, ColumnViewColumn, ColumnViewSorter, CustomSorter,
+    DragSource, DropTarget, GestureClick, GridView, Image, Label, ListItem, MultiSelection,
+    Orientation, Picture, PolicyType, Popover, PropagationPhase, ScrolledWindow, Separator,
+    SignalListItemFactory, SortType, Stack, Widget,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,7 @@ pub struct FilePaneView {
     icon_size_px: Rc<Cell<u32>>,
     active_context_popover: Rc<RefCell<Option<Popover>>>,
     thumb_targets: Rc<RefCell<Vec<ThumbTarget>>>,
+    right_click_hit_item: Rc<Cell<bool>>,
 }
 
 pub struct PaneCallbacks {
@@ -98,6 +100,7 @@ pub struct PaneCallbacks {
     pub on_exit_search: Rc<dyn Fn()>,
     pub on_connect_remote: Rc<dyn Fn()>,
     pub on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+    pub on_sort_changed: Rc<dyn Fn(SortKey, SortOrder)>,
     pub has_clipboard_items: Rc<dyn Fn() -> bool>,
 }
 
@@ -203,6 +206,7 @@ impl FilePaneView {
         root.append(&notice_bar);
 
         let icon_size_px = Rc::new(Cell::new(cfg.icon_size_px));
+        let right_click_hit_item = Rc::new(Cell::new(false));
         let (thumb_tx, thumb_rx_raw) = mpsc::channel::<(PathBuf, PathBuf)>();
         let thumb_rx = Rc::new(RefCell::new(thumb_rx_raw));
         let thumb_targets: Rc<RefCell<Vec<ThumbTarget>>> = Rc::new(RefCell::new(Vec::new()));
@@ -210,7 +214,13 @@ impl FilePaneView {
         let thumb_timer_running = Rc::new(Cell::new(false));
 
         // 1. Virtualized Details ColumnView
-        let details_view = build_details_column_view(&selection, cfg.click_activation);
+        let details_view = build_details_column_view(
+            &selection,
+            &store,
+            cfg.click_activation,
+            right_click_hit_item.clone(),
+            cb.on_sort_changed.clone(),
+        );
         let details_scroll = ScrolledWindow::new();
         details_scroll.set_hexpand(true);
         details_scroll.set_vexpand(true);
@@ -220,8 +230,10 @@ impl FilePaneView {
         // 2. Virtualized Dolphin-style Icon GridView
         let icons_view = build_icons_grid_view(
             &selection,
+            &store,
             cfg.click_activation,
             icon_size_px.clone(),
+            right_click_hit_item.clone(),
             core.clone(),
             thumb_tx,
             thumb_rx,
@@ -236,7 +248,12 @@ impl FilePaneView {
         icons_scroll.set_child(Some(&icons_view));
 
         // 3. Virtualized Compact GridView
-        let compact_view = build_compact_grid_view(&selection, cfg.click_activation);
+        let compact_view = build_compact_grid_view(
+            &selection,
+            &store,
+            cfg.click_activation,
+            right_click_hit_item.clone(),
+        );
         let compact_scroll = ScrolledWindow::new();
         compact_scroll.set_hexpand(true);
         compact_scroll.set_vexpand(true);
@@ -272,6 +289,7 @@ impl FilePaneView {
             icon_size_px,
             active_context_popover: Rc::new(RefCell::new(None)),
             thumb_targets,
+            right_click_hit_item,
         };
 
         pane.set_view_mode(cfg.default_view_mode);
@@ -353,38 +371,37 @@ impl FilePaneView {
             });
         }
 
-        let right_click = GestureClick::builder().button(3).build();
+        let right_click_reset = GestureClick::builder()
+            .button(3)
+            .propagation_phase(PropagationPhase::Capture)
+            .build();
+        {
+            let hit_flag = self.right_click_hit_item.clone();
+            right_click_reset.connect_pressed(move |_, _, _, _| {
+                hit_flag.set(false);
+            });
+        }
+        self.view_stack.add_controller(right_click_reset);
+
+        let right_click = GestureClick::builder()
+            .button(3)
+            .propagation_phase(PropagationPhase::Bubble)
+            .build();
         {
             let p_ctx = self.clone();
             let c_ctx = core.clone();
             let cb_ctx = cb.clone();
+            let hit_flag = self.right_click_hit_item.clone();
             right_click.connect_pressed(move |gesture, _, x, y| {
+                if !hit_flag.get() {
+                    p_ctx.clear_selection();
+                }
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
                 (cb_ctx.on_focus)();
                 p_ctx.open_context_menu(&c_ctx, &cb_ctx, x, y);
             });
         }
         self.view_stack.add_controller(right_click);
-
-        let drag_source = DragSource::builder()
-            .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE)
-            .build();
-        {
-            let p_drag = self.clone();
-            drag_source.connect_prepare(move |_, _, _| {
-                let paths = p_drag.selected_paths();
-                if paths.is_empty() {
-                    return None;
-                }
-                let mut payload = String::from("banyux-paths:\n");
-                for p in paths {
-                    payload.push_str(&p.to_string_lossy());
-                    payload.push('\n');
-                }
-                Some(gdk::ContentProvider::for_value(&payload.to_value()))
-            });
-        }
-        self.view_stack.add_controller(drag_source);
 
         let drop_target = DropTarget::new(
             glib::Type::STRING,
@@ -502,6 +519,10 @@ impl FilePaneView {
         self.store.n_items()
     }
 
+    pub fn is_in_search_mode(&self) -> bool {
+        self.is_search_mode.get()
+    }
+
     pub fn folder_and_file_counts(&self) -> (usize, usize, u64) {
         let n = self.store.n_items();
         let mut folders = 0usize;
@@ -563,6 +584,13 @@ impl FilePaneView {
             } else {
                 self.selection.select_item(pos, false);
             }
+        }
+    }
+
+    pub fn cleanup_popovers(&self) {
+        if let Some(prev) = self.active_context_popover.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
         }
     }
 
@@ -960,39 +988,118 @@ fn concise_card_type_label(entry: &FileEntry) -> String {
     entry.category.type_label().to_string()
 }
 
+fn attach_item_pointer_controllers(
+    widget: &impl IsA<Widget>,
+    item: &ListItem,
+    selection: &MultiSelection,
+    store: &gio::ListStore,
+    right_click_hit: &Rc<Cell<bool>>,
+    attach_drag: bool,
+) {
+    let rc_capture = GestureClick::builder()
+        .button(3)
+        .propagation_phase(PropagationPhase::Capture)
+        .build();
+    {
+        let weak_item = item.downgrade();
+        let weak_sel = selection.downgrade();
+        let hit_flag = right_click_hit.clone();
+        rc_capture.connect_pressed(move |_, _, _, _| {
+            hit_flag.set(true);
+            let (Some(li), Some(sel)) = (weak_item.upgrade(), weak_sel.upgrade()) else {
+                return;
+            };
+            let pos = li.position();
+            if pos != gtk4::INVALID_LIST_POSITION && !sel.is_selected(pos) {
+                sel.select_item(pos, true);
+            }
+        });
+    }
+    widget.as_ref().add_controller(rc_capture);
+
+    if attach_drag {
+        let drag_src = DragSource::builder()
+            .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE)
+            .build();
+        let weak_item = item.downgrade();
+        let weak_sel = selection.downgrade();
+        let weak_store = store.downgrade();
+        drag_src.connect_prepare(move |_, _, _| {
+            let (Some(li), Some(sel), Some(st)) = (
+                weak_item.upgrade(),
+                weak_sel.upgrade(),
+                weak_store.upgrade(),
+            ) else {
+                return None;
+            };
+            let pos = li.position();
+            if pos != gtk4::INVALID_LIST_POSITION && !sel.is_selected(pos) {
+                sel.select_item(pos, true);
+            }
+            let bitset = sel.selection();
+            let count = bitset.size();
+            if count == 0 {
+                return None;
+            }
+            let mut payload = String::from("banyux-paths:\n");
+            let mut any = false;
+            for idx in 0..count {
+                let p_idx = bitset.nth(idx as u32);
+                if let Some(obj) = st.item(p_idx).and_downcast::<FileEntryObject>() {
+                    payload.push_str(&obj.entry().path.to_string_lossy());
+                    payload.push('\n');
+                    any = true;
+                }
+            }
+            any.then(|| gdk::ContentProvider::for_value(&payload.to_value()))
+        });
+        widget.as_ref().add_controller(drag_src);
+    }
+}
+
 fn build_details_column_view(
     selection: &MultiSelection,
+    store: &gio::ListStore,
     click_mode: ClickActivation,
+    right_click_hit: Rc<Cell<bool>>,
+    on_sort_changed: Rc<dyn Fn(SortKey, SortOrder)>,
 ) -> ColumnView {
     let cv = ColumnView::new(Some(selection.clone()));
     cv.set_show_row_separators(false);
     cv.set_show_column_separators(false);
+    cv.set_enable_rubberband(true);
     cv.set_single_click_activate(click_mode == ClickActivation::SingleClick);
 
     // Column 1: Full-Color Icon + Name + Symlink Emblem
     let name_factory = SignalListItemFactory::new();
-    name_factory.connect_setup(|_, obj| {
-        let Some(item) = obj.downcast_ref::<ListItem>() else {
-            return;
-        };
-        let row = GtkBox::new(Orientation::Horizontal, 8);
-        row.set_margin_top(3);
-        row.set_margin_bottom(3);
-        row.set_margin_start(6);
-        row.set_size_request(165, -1);
-        let icon = Image::new();
-        let lbl = Label::new(None);
-        lbl.set_xalign(0.0);
-        lbl.set_hexpand(true);
-        lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        let sym_badge = Image::from_icon_name("emblem-symbolic-link");
-        sym_badge.set_pixel_size(12);
-        sym_badge.set_visible(false);
-        row.append(&icon);
-        row.append(&lbl);
-        row.append(&sym_badge);
-        item.set_child(Some(&row));
-    });
+    {
+        let sel_c = selection.clone();
+        let st_c = store.clone();
+        let hit_c = right_click_hit.clone();
+        name_factory.connect_setup(move |_, obj| {
+            let Some(item) = obj.downcast_ref::<ListItem>() else {
+                return;
+            };
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.set_margin_top(3);
+            row.set_margin_bottom(3);
+            row.set_margin_start(6);
+            row.set_size_request(165, -1);
+            let icon = Image::new();
+            let lbl = Label::new(None);
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            let sym_badge = Image::from_icon_name("emblem-symbolic-link");
+            sym_badge.set_pixel_size(12);
+            sym_badge.set_visible(false);
+            row.append(&icon);
+            row.append(&lbl);
+            row.append(&sym_badge);
+            attach_item_pointer_controllers(&row, item, &sel_c, &st_c, &hit_c, true);
+            item.set_child(Some(&row));
+        });
+    }
     name_factory.connect_bind(|_, obj| {
         let Some(item) = obj.downcast_ref::<ListItem>() else {
             return;
@@ -1023,56 +1130,135 @@ fn build_details_column_view(
     let col_name = ColumnViewColumn::new(Some("Name"), Some(name_factory));
     col_name.set_expand(true);
     col_name.set_resizable(true);
+    let sorter_name = CustomSorter::new(|_, _| gtk4::Ordering::Equal);
+    col_name.set_sorter(Some(&sorter_name));
     cv.append_column(&col_name);
 
     // Column 2: Size / Folder Item Count
-    let col_size = build_text_column("Size", Align::End, true, |e| {
-        format_folder_count_or_size(&e)
-    });
+    let col_size = build_text_column(
+        "Size",
+        Align::End,
+        true,
+        selection,
+        store,
+        &right_click_hit,
+        |e| format_folder_count_or_size(&e),
+    );
     col_size.set_fixed_width(86);
     col_size.set_resizable(true);
+    let sorter_size = CustomSorter::new(|_, _| gtk4::Ordering::Equal);
+    col_size.set_sorter(Some(&sorter_size));
     cv.append_column(&col_size);
 
     // Column 3: Type
-    let col_type = build_text_column("Type", Align::Start, true, |e| concise_card_type_label(&e));
+    let col_type = build_text_column(
+        "Type",
+        Align::Start,
+        true,
+        selection,
+        store,
+        &right_click_hit,
+        |e| concise_card_type_label(&e),
+    );
     col_type.set_fixed_width(106);
     col_type.set_resizable(true);
+    let sorter_type = CustomSorter::new(|_, _| gtk4::Ordering::Equal);
+    col_type.set_sorter(Some(&sorter_type));
     cv.append_column(&col_type);
 
     // Column 4: Modified
-    let col_mod = build_text_column("Modified", Align::Start, true, |e| {
-        format_timestamp_local(e.modified_epoch)
-    });
+    let col_mod = build_text_column(
+        "Modified",
+        Align::Start,
+        true,
+        selection,
+        store,
+        &right_click_hit,
+        |e| format_timestamp_local(e.modified_epoch),
+    );
     col_mod.set_fixed_width(134);
     col_mod.set_resizable(true);
+    let sorter_mod = CustomSorter::new(|_, _| gtk4::Ordering::Equal);
+    col_mod.set_sorter(Some(&sorter_mod));
     cv.append_column(&col_mod);
 
     // Column 5: Permissions
-    let col_perm = build_text_column("Permissions", Align::Start, true, |e| e.permissions_rwx);
+    let col_perm = build_text_column(
+        "Permissions",
+        Align::Start,
+        true,
+        selection,
+        store,
+        &right_click_hit,
+        |e| e.permissions_rwx,
+    );
     col_perm.set_fixed_width(96);
     cv.append_column(&col_perm);
+
+    if let Some(cv_sorter) = cv.sorter().and_downcast::<ColumnViewSorter>() {
+        let c_name = col_name;
+        let c_size = col_size;
+        let c_type = col_type;
+        let c_mod = col_mod;
+        cv_sorter.connect_changed(move |sorter, _| {
+            let Some(active_col) = sorter.primary_sort_column() else {
+                return;
+            };
+            let key = if active_col == c_name {
+                SortKey::Name
+            } else if active_col == c_size {
+                SortKey::Size
+            } else if active_col == c_type {
+                SortKey::Type
+            } else if active_col == c_mod {
+                SortKey::Modified
+            } else {
+                return;
+            };
+            let order = match sorter.primary_sort_order() {
+                SortType::Descending => SortOrder::Descending,
+                _ => SortOrder::Ascending,
+            };
+            on_sort_changed(key, order);
+        });
+    }
 
     cv
 }
 
-fn build_text_column<F>(title: &str, align: Align, muted: bool, extractor: F) -> ColumnViewColumn
+fn build_text_column<F>(
+    title: &str,
+    align: Align,
+    muted: bool,
+    selection: &MultiSelection,
+    store: &gio::ListStore,
+    right_click_hit: &Rc<Cell<bool>>,
+    extractor: F,
+) -> ColumnViewColumn
 where
     F: Fn(FileEntry) -> String + 'static,
 {
     let factory = SignalListItemFactory::new();
-    factory.connect_setup(move |_, obj| {
-        let Some(item) = obj.downcast_ref::<ListItem>() else {
-            return;
-        };
-        let lbl = Label::new(None);
-        lbl.set_halign(align);
-        lbl.set_margin_start(6);
-        lbl.set_margin_end(6);
-        if muted {
-            lbl.add_css_class("bx-muted");
-        }
-        item.set_child(Some(&lbl));
-    });
+    {
+        let sel_c = selection.clone();
+        let st_c = store.clone();
+        let hit_c = right_click_hit.clone();
+        factory.connect_setup(move |_, obj| {
+            let Some(item) = obj.downcast_ref::<ListItem>() else {
+                return;
+            };
+            let lbl = Label::new(None);
+            lbl.set_halign(align);
+            lbl.set_hexpand(true);
+            lbl.set_margin_start(6);
+            lbl.set_margin_end(6);
+            if muted {
+                lbl.add_css_class("bx-muted");
+            }
+            attach_item_pointer_controllers(&lbl, item, &sel_c, &st_c, &hit_c, false);
+            item.set_child(Some(&lbl));
+        });
+    }
     factory.connect_bind(move |_, obj| {
         let Some(item) = obj.downcast_ref::<ListItem>() else {
             return;
@@ -1091,8 +1277,10 @@ where
 #[allow(clippy::too_many_arguments)]
 fn build_icons_grid_view(
     selection: &MultiSelection,
+    store: &gio::ListStore,
     click_mode: ClickActivation,
     icon_size_px: Rc<Cell<u32>>,
+    right_click_hit: Rc<Cell<bool>>,
     core: FileManagerCore,
     thumb_tx: mpsc::Sender<(PathBuf, PathBuf)>,
     thumb_rx: Rc<RefCell<mpsc::Receiver<(PathBuf, PathBuf)>>>,
@@ -1101,45 +1289,51 @@ fn build_icons_grid_view(
     thumb_timer_running: Rc<Cell<bool>>,
 ) -> GridView {
     let factory = SignalListItemFactory::new();
-    factory.connect_setup(|_, obj| {
-        let Some(item) = obj.downcast_ref::<ListItem>() else {
-            return;
-        };
-        let card = GtkBox::new(Orientation::Vertical, 3);
-        card.add_css_class("bx-icon-card");
-        card.set_halign(Align::Center);
-        card.set_width_request(126);
+    {
+        let sel_c = selection.clone();
+        let st_c = store.clone();
+        let hit_c = right_click_hit;
+        factory.connect_setup(move |_, obj| {
+            let Some(item) = obj.downcast_ref::<ListItem>() else {
+                return;
+            };
+            let card = GtkBox::new(Orientation::Vertical, 3);
+            card.add_css_class("bx-icon-card");
+            card.set_halign(Align::Center);
+            card.set_width_request(126);
 
-        let img = Image::new();
-        img.set_halign(Align::Center);
-        img.set_margin_bottom(2);
+            let img = Image::new();
+            img.set_halign(Align::Center);
+            img.set_margin_bottom(2);
 
-        let pic = Picture::new();
-        pic.set_can_shrink(true);
-        pic.set_halign(Align::Center);
-        pic.set_margin_bottom(2);
-        pic.set_visible(false);
+            let pic = Picture::new();
+            pic.set_can_shrink(true);
+            pic.set_halign(Align::Center);
+            pic.set_margin_bottom(2);
+            pic.set_visible(false);
 
-        let title_lbl = Label::new(None);
-        title_lbl.add_css_class("bx-card-title");
-        title_lbl.set_justify(gtk4::Justification::Center);
-        title_lbl.set_wrap(true);
-        title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        title_lbl.set_lines(2);
-        title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        title_lbl.set_max_width_chars(15);
+            let title_lbl = Label::new(None);
+            title_lbl.add_css_class("bx-card-title");
+            title_lbl.set_justify(gtk4::Justification::Center);
+            title_lbl.set_wrap(true);
+            title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            title_lbl.set_lines(2);
+            title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            title_lbl.set_max_width_chars(15);
 
-        let sub_lbl = Label::new(None);
-        sub_lbl.add_css_class("bx-card-sub");
-        sub_lbl.set_justify(gtk4::Justification::Center);
-        sub_lbl.set_lines(2);
+            let sub_lbl = Label::new(None);
+            sub_lbl.add_css_class("bx-card-sub");
+            sub_lbl.set_justify(gtk4::Justification::Center);
+            sub_lbl.set_lines(2);
 
-        card.append(&img);
-        card.append(&pic);
-        card.append(&title_lbl);
-        card.append(&sub_lbl);
-        item.set_child(Some(&card));
-    });
+            card.append(&img);
+            card.append(&pic);
+            card.append(&title_lbl);
+            card.append(&sub_lbl);
+            attach_item_pointer_controllers(&card, item, &sel_c, &st_c, &hit_c, true);
+            item.set_child(Some(&card));
+        });
+    }
 
     factory.connect_bind(move |_, obj| {
         let Some(item) = obj.downcast_ref::<ListItem>() else {
@@ -1153,6 +1347,7 @@ fn build_icons_grid_view(
         };
         let entry = entry_obj.entry();
         let px = icon_size_px.get() as i32;
+        card.set_width_request((px + 58).clamp(104, 192));
 
         let Some(img_w) = card.first_child() else {
             return;
@@ -1238,6 +1433,7 @@ fn build_icons_grid_view(
     let gv = GridView::new(Some(selection.clone()), Some(factory));
     gv.set_min_columns(2);
     gv.set_max_columns(14);
+    gv.set_enable_rubberband(true);
     gv.set_single_click_activate(click_mode == ClickActivation::SingleClick);
     gv
 }
@@ -1283,33 +1479,44 @@ fn ensure_thumb_drain_timer(
     });
 }
 
-fn build_compact_grid_view(selection: &MultiSelection, click_mode: ClickActivation) -> GridView {
+fn build_compact_grid_view(
+    selection: &MultiSelection,
+    store: &gio::ListStore,
+    click_mode: ClickActivation,
+    right_click_hit: Rc<Cell<bool>>,
+) -> GridView {
     let factory = SignalListItemFactory::new();
-    factory.connect_setup(|_, obj| {
-        let Some(item) = obj.downcast_ref::<ListItem>() else {
-            return;
-        };
-        let row = GtkBox::new(Orientation::Horizontal, 7);
-        row.add_css_class("bx-compact-card");
-        row.set_width_request(220);
+    {
+        let sel_c = selection.clone();
+        let st_c = store.clone();
+        let hit_c = right_click_hit;
+        factory.connect_setup(move |_, obj| {
+            let Some(item) = obj.downcast_ref::<ListItem>() else {
+                return;
+            };
+            let row = GtkBox::new(Orientation::Horizontal, 7);
+            row.add_css_class("bx-compact-card");
+            row.set_width_request(220);
 
-        let icon = Image::new();
+            let icon = Image::new();
 
-        let name_lbl = Label::new(None);
-        name_lbl.set_xalign(0.0);
-        name_lbl.set_hexpand(true);
-        name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        name_lbl.set_max_width_chars(22);
+            let name_lbl = Label::new(None);
+            name_lbl.set_xalign(0.0);
+            name_lbl.set_hexpand(true);
+            name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            name_lbl.set_max_width_chars(22);
 
-        let size_lbl = Label::new(None);
-        size_lbl.add_css_class("bx-muted");
-        size_lbl.set_xalign(1.0);
+            let size_lbl = Label::new(None);
+            size_lbl.add_css_class("bx-muted");
+            size_lbl.set_xalign(1.0);
 
-        row.append(&icon);
-        row.append(&name_lbl);
-        row.append(&size_lbl);
-        item.set_child(Some(&row));
-    });
+            row.append(&icon);
+            row.append(&name_lbl);
+            row.append(&size_lbl);
+            attach_item_pointer_controllers(&row, item, &sel_c, &st_c, &hit_c, true);
+            item.set_child(Some(&row));
+        });
+    }
 
     factory.connect_bind(|_, obj| {
         let Some(item) = obj.downcast_ref::<ListItem>() else {
@@ -1347,6 +1554,7 @@ fn build_compact_grid_view(selection: &MultiSelection, click_mode: ClickActivati
     let gv = GridView::new(Some(selection.clone()), Some(factory));
     gv.set_min_columns(1);
     gv.set_max_columns(5);
+    gv.set_enable_rubberband(true);
     gv.set_single_click_activate(click_mode == ClickActivation::SingleClick);
     gv
 }

@@ -50,7 +50,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DropDown, DropTarget,
     Entry, EventControllerKey, GestureClick, HeaderBar, Image, Label, Orientation, Paned,
-    PolicyType, Popover, ProgressBar, ScrolledWindow, Separator, Stack,
+    PolicyType, Popover, ProgressBar, PropagationPhase, ScrolledWindow, Separator, Stack,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -98,8 +98,10 @@ struct WindowState {
     btn_transfers: Button,
     btn_menu: Button,
     menu_popover: RefCell<Option<Popover>>,
+    transfer_popover: RefCell<Option<Popover>>,
     split_ops_box: GtkBox,
     location_stack: Stack,
+    crumbs_scroll: ScrolledWindow,
     crumbs_box: GtkBox,
     location_entry: Entry,
 
@@ -142,6 +144,7 @@ struct WindowState {
     disk_bar: ProgressBar,
     disk_lbl: Label,
     last_hidden_count: Cell<usize>,
+    alive_probe: Rc<()>,
 }
 
 impl BanyuxFilesWindow {
@@ -537,8 +540,10 @@ impl BanyuxFilesWindow {
             btn_transfers,
             btn_menu,
             menu_popover: RefCell::new(None),
+            transfer_popover: RefCell::new(None),
             split_ops_box,
             location_stack,
+            crumbs_scroll,
             crumbs_box,
             location_entry,
             tab_list_box,
@@ -573,6 +578,7 @@ impl BanyuxFilesWindow {
             disk_bar,
             disk_lbl,
             last_hidden_count: Cell::new(0),
+            alive_probe: Rc::new(()),
         });
 
         let handle = Self { inner: state };
@@ -600,11 +606,47 @@ impl BanyuxFilesWindow {
         handle.wire_volume_monitor();
         handle.refresh_sidebar();
         handle.refresh_all();
+
+        // Anchor strong `Rc<WindowState>` lifetime to the GTK `ApplicationWindow` so all
+        // `Weak<WindowState>` widget callbacks stay live after `connect_activate` returns,
+        // and release cleanly with zero reference-cycle leak when the window closes.
+        // Uses `Cell` (by-value swap) so re-entrant GTK `destroy` signals can never borrow-conflict.
+        let keep_alive: Rc<Cell<Option<Self>>> = Rc::new(Cell::new(Some(handle.clone())));
+        {
+            let w_close = handle.downgrade();
+            let ka_close = keep_alive.clone();
+            handle.inner.window.connect_close_request(move |_| {
+                if let Some(win) = Self::from_weak(&w_close) {
+                    win.cancel_active_search();
+                    win.persist_session();
+                    win.teardown_popovers_and_monitors();
+                }
+                let ka_idle = ka_close.clone();
+                glib::idle_add_local_once(move || {
+                    drop(ka_idle.take());
+                });
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let ka_destroy = keep_alive;
+            handle.inner.window.connect_destroy(move |_| {
+                if let Some(win) = ka_destroy.take() {
+                    win.teardown_popovers_and_monitors();
+                    drop(win);
+                }
+            });
+        }
+
         handle
     }
 
     pub fn gtk_window(&self) -> &ApplicationWindow {
         &self.inner.window
+    }
+
+    pub fn alive_probe(&self) -> Weak<()> {
+        Rc::downgrade(&self.inner.alive_probe)
     }
 
     pub fn present(&self) {
@@ -613,6 +655,7 @@ impl BanyuxFilesWindow {
 
     pub fn navigate_to(&self, loc: VirtualLocation) {
         self.cancel_active_search();
+        self.inner.location_stack.set_visible_child_name("crumbs");
         if let VirtualLocation::Filesystem(p) = &loc {
             let _ = self.inner.core.db.record_recent_location(p, true);
         }
@@ -798,11 +841,15 @@ impl BanyuxFilesWindow {
         let w_exit = self.downgrade();
         let w_net = self.downgrade();
         let w_drop = self.downgrade();
+        let w_sort = self.downgrade();
         let w_clip = self.downgrade();
 
         Rc::new(PaneCallbacks {
             on_focus: Rc::new(move || {
                 if let Some(win) = Self::from_weak(&w_focus) {
+                    if win.inner.location_stack.visible_child_name().as_deref() == Some("entry") {
+                        win.inner.location_stack.set_visible_child_name("crumbs");
+                    }
                     let changed = {
                         let mut tabs = win.inner.tabs.borrow_mut();
                         let cur = tabs.current_tab_mut();
@@ -863,6 +910,17 @@ impl BanyuxFilesWindow {
                         TransferOpKind::Copy
                     };
                     win.enqueue_transfer(kind, sources, Some(dest_dir), false);
+                }
+            }),
+            on_sort_changed: Rc::new(move |new_key, new_order| {
+                if let Some(win) = Self::from_weak(&w_sort) {
+                    if win.inner.sort_key.get() != new_key
+                        || win.inner.sort_order.get() != new_order
+                    {
+                        win.inner.sort_key.set(new_key);
+                        win.inner.sort_order.set(new_order);
+                        win.refresh_all();
+                    }
                 }
             }),
             has_clipboard_items: Rc::new(move || {
@@ -931,6 +989,10 @@ impl BanyuxFilesWindow {
             let w = self.downgrade();
             self.inner.btn_transfers.connect_clicked(move |btn| {
                 if let Some(win) = Self::from_weak(&w) {
+                    if let Some(prev) = win.inner.transfer_popover.borrow_mut().take() {
+                        prev.popdown();
+                        prev.unparent();
+                    }
                     let w_cb = win.downgrade();
                     let pop = build_transfer_queue_popover(
                         btn,
@@ -942,6 +1004,7 @@ impl BanyuxFilesWindow {
                             }
                         }),
                     );
+                    *win.inner.transfer_popover.borrow_mut() = Some(pop.clone());
                     pop.popup();
                 }
             });
@@ -1029,14 +1092,32 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        // Editable Location Bar
+        // Editable Location Bar (toggle via edit button, or click empty space in breadcrumb bar)
         {
             let w = self.downgrade();
             btn_edit_path.connect_clicked(move |_| {
                 if let Some(win) = Self::from_weak(&w) {
+                    if win.inner.location_stack.visible_child_name().as_deref() == Some("entry") {
+                        win.inner.location_stack.set_visible_child_name("crumbs");
+                    } else {
+                        win.focus_location_entry();
+                    }
+                }
+            });
+        }
+        {
+            let click_empty_crumbs = GestureClick::builder()
+                .button(1)
+                .propagation_phase(PropagationPhase::Bubble)
+                .build();
+            let w = self.downgrade();
+            click_empty_crumbs.connect_released(move |gesture, _, _, _| {
+                if let Some(win) = Self::from_weak(&w) {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
                     win.focus_location_entry();
                 }
             });
+            self.inner.crumbs_scroll.add_controller(click_empty_crumbs);
         }
         {
             let w = self.downgrade();
@@ -1205,16 +1286,30 @@ impl BanyuxFilesWindow {
                 }
             });
         }
-        {
-            let w = self.downgrade();
-            self.inner.window.connect_close_request(move |_| {
-                if let Some(win) = Self::from_weak(&w) {
-                    win.cancel_active_search();
-                    win.persist_session();
-                }
-                glib::Propagation::Proceed
-            });
+    }
+
+    fn teardown_popovers_and_monitors(&self) {
+        if let Some(prev) = self.inner.menu_popover.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
         }
+        if let Some(prev) = self.inner.transfer_popover.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
+        }
+        if let Some(prev) = self.inner.sidebar_context_pop.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
+        }
+        if let Some(pri) = self.inner.primary_pane.borrow().as_ref() {
+            pri.cleanup_popovers();
+        }
+        if let Some(sec) = self.inner.secondary_pane.borrow().as_ref() {
+            sec.cleanup_popovers();
+        }
+        *self.inner.primary_monitor.borrow_mut() = None;
+        *self.inner.secondary_monitor.borrow_mut() = None;
+        *self.inner.volume_monitor_hold.borrow_mut() = None;
     }
 
     fn open_workspace_menu(&self, anchor: &Button) {
@@ -1726,6 +1821,7 @@ impl BanyuxFilesWindow {
 
     fn go_back(&self) {
         self.cancel_active_search();
+        self.inner.location_stack.set_visible_child_name("crumbs");
         let moved = self
             .inner
             .tabs
@@ -1742,6 +1838,7 @@ impl BanyuxFilesWindow {
 
     fn go_forward(&self) {
         self.cancel_active_search();
+        self.inner.location_stack.set_visible_child_name("crumbs");
         let moved = self
             .inner
             .tabs
@@ -1758,6 +1855,7 @@ impl BanyuxFilesWindow {
 
     fn go_up(&self) {
         self.cancel_active_search();
+        self.inner.location_stack.set_visible_child_name("crumbs");
         let moved = self
             .inner
             .tabs
@@ -2273,6 +2371,16 @@ impl BanyuxFilesWindow {
                     }
                 });
                 pill.append(&close_btn);
+
+                let mid_close = GestureClick::builder().button(2).build();
+                let w_mid = self.downgrade();
+                mid_close.connect_pressed(move |gesture, _, _, _| {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    if let Some(win) = Self::from_weak(&w_mid) {
+                        win.close_tab_index(idx);
+                    }
+                });
+                pill.add_controller(mid_close);
             }
             self.inner.tab_list_box.append(&pill);
         }
@@ -2462,6 +2570,22 @@ impl BanyuxFilesWindow {
         }
     }
 
+    fn is_any_pane_in_search_mode(&self) -> bool {
+        let pri = self
+            .inner
+            .primary_pane
+            .borrow()
+            .as_ref()
+            .is_some_and(FilePaneView::is_in_search_mode);
+        let sec = self
+            .inner
+            .secondary_pane
+            .borrow()
+            .as_ref()
+            .is_some_and(FilePaneView::is_in_search_mode);
+        pri || sec
+    }
+
     fn install_directory_monitor(&self, dir_path: &Path, is_primary: bool) {
         let gfile = gio::File::for_path(dir_path);
         let monitor = gfile
@@ -2481,7 +2605,9 @@ impl BanyuxFilesWindow {
                 glib::timeout_add_local(Duration::from_millis(280), move || {
                     if let Some(win2) = Self::from_weak(&w_tick) {
                         win2.inner.monitor_debounce_armed.set(false);
-                        if win2.inner.active_search.borrow().is_none() {
+                        if win2.inner.active_search.borrow().is_none()
+                            && !win2.is_any_pane_in_search_mode()
+                        {
                             win2.load_panes_from_current_tab();
                             win2.update_status_and_disk_bar();
                         }

@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Mukutist
 //
 // Main-thread GTK4 UI integration tests for BANYUX File Manager (`harness = false`).
-// Verifies window startup, virtualized view modes, multi-tab lifecycle, F3 split view,
-// navigation, selection/preview updates, async search, and SQLite session persistence.
+// Tests BOTH programmatic API hooks AND real GTK4 widget click/activate signal flows
+// AFTER `connect_activate` returns and drops the local `BanyuxFilesWindow` handle
+// (reproducing the exact `main.rs` application lifecycle).
 
 use files_core::config::{AppPaths, ViewMode};
 use files_core::navigation::VirtualLocation;
@@ -12,10 +13,11 @@ use files_ui::BanyuxFilesWindow;
 use gtk4::gio::ApplicationFlags;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::Application;
+use gtk4::{Application, Button, Entry, GridView, Widget, Window};
 use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,403 @@ fn pump_events_for(ms: u64) {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+fn collect_widgets(root: &Widget, out: &mut Vec<Widget>) {
+    out.push(root.clone());
+    if let Some(win) = root.downcast_ref::<Window>() {
+        if let Some(tb) = win.titlebar() {
+            collect_widgets(&tb, out);
+        }
+    }
+    let mut child_opt = root.first_child();
+    while let Some(child) = child_opt {
+        collect_widgets(&child, out);
+        child_opt = child.next_sibling();
+    }
+}
+
+fn find_button_by_label(root: &Window, target_label: &str) -> Option<Button> {
+    let mut all = Vec::new();
+    collect_widgets(root.upcast_ref::<Widget>(), &mut all);
+    for w in all {
+        if let Ok(btn) = w.downcast::<Button>() {
+            if btn.label().as_deref() == Some(target_label) {
+                return Some(btn);
+            }
+            if let Some(child) = btn.child() {
+                let mut inner = Vec::new();
+                collect_widgets(&child, &mut inner);
+                for iw in inner {
+                    if let Ok(lbl) = iw.downcast::<gtk4::Label>() {
+                        if lbl.text().as_str() == target_label {
+                            return Some(btn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_button_by_tooltip(root: &Window, needle: &str) -> Option<Button> {
+    let mut all = Vec::new();
+    collect_widgets(root.upcast_ref::<Widget>(), &mut all);
+    for w in all {
+        if let Ok(btn) = w.downcast::<Button>() {
+            if btn
+                .tooltip_text()
+                .is_some_and(|t| t.as_str().contains(needle))
+            {
+                return Some(btn);
+            }
+        }
+    }
+    None
+}
+
+fn find_first_visible_gridview(root: &Window) -> Option<GridView> {
+    let mut all = Vec::new();
+    collect_widgets(root.upcast_ref::<Widget>(), &mut all);
+    for w in all {
+        if let Ok(gv) = w.downcast::<GridView>() {
+            if gv.is_visible() {
+                return Some(gv);
+            }
+        }
+    }
+    None
+}
+
+fn find_widget_with_css(root: &Window, css_class: &str) -> Option<Widget> {
+    let mut all = Vec::new();
+    collect_widgets(root.upcast_ref::<Widget>(), &mut all);
+    all.into_iter().find(|w| w.has_css_class(css_class))
+}
+
+fn find_location_entry(root: &Window) -> Option<Entry> {
+    let mut all = Vec::new();
+    collect_widgets(root.upcast_ref::<Widget>(), &mut all);
+    for w in all {
+        if let Ok(ent) = w.downcast::<Entry>() {
+            if ent
+                .placeholder_text()
+                .is_some_and(|p| p.contains("Enter path"))
+            {
+                return Some(ent);
+            }
+        }
+    }
+    None
+}
+
+fn run_programmatic_api_suite(core: &FileManagerCore, workspace: &Path, sub_docs: &Path) {
+    let app = Application::builder()
+        .application_id("org.banyux.FileManager.UiTestApi")
+        .flags(ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let passed = Rc::new(Cell::new(false));
+    let passed_clone = passed.clone();
+    let core_c = core.clone();
+    let workspace_clone = workspace.to_path_buf();
+    let sub_docs_clone = sub_docs.to_path_buf();
+
+    app.connect_activate(move |gtk_app| {
+        let win = BanyuxFilesWindow::build(
+            gtk_app,
+            core_c.clone(),
+            vec![VirtualLocation::Filesystem(workspace_clone.clone())],
+        );
+        win.present();
+        pump_events_for(80);
+
+        assert_eq!(
+            win.active_entry_count(),
+            4,
+            "expected 4 visible entries in workspace"
+        );
+        assert_eq!(win.tab_count(), 1);
+        assert!(!win.is_split_active());
+
+        win.set_view_mode(ViewMode::Icons);
+        pump_events_for(30);
+        win.set_view_mode(ViewMode::Compact);
+        pump_events_for(30);
+        win.set_view_mode(ViewMode::Details);
+        pump_events_for(30);
+
+        win.select_first_item();
+        pump_events_for(30);
+
+        win.navigate_to(VirtualLocation::Filesystem(sub_docs_clone.clone()));
+        pump_events_for(40);
+        assert_eq!(win.active_entry_count(), 1, "expected 1 file in Documents");
+
+        win.new_tab(Some(VirtualLocation::Filesystem(workspace_clone.clone())));
+        pump_events_for(40);
+        assert_eq!(win.tab_count(), 2);
+        win.close_current_tab();
+        pump_events_for(30);
+        assert_eq!(win.tab_count(), 1);
+        win.reopen_closed_tab();
+        pump_events_for(40);
+        assert_eq!(win.tab_count(), 2);
+
+        win.toggle_split_view();
+        pump_events_for(40);
+        assert!(win.is_split_active(), "split view must be active");
+        win.switch_split_focus();
+        pump_events_for(20);
+        win.toggle_split_view();
+        pump_events_for(30);
+        assert!(!win.is_split_active(), "split view must close cleanly");
+
+        win.navigate_to(VirtualLocation::Filesystem(workspace_clone.clone()));
+        pump_events_for(30);
+        win.open_search_with_query("quarterly_report");
+        pump_events_for(260);
+        assert_eq!(
+            win.active_entry_count(),
+            1,
+            "async recursive search must find quarterly_report.md"
+        );
+
+        passed_clone.set(true);
+        win.gtk_window().close();
+    });
+
+    let code = app.run_with_args(&["banyux-files-ui-api-test"]);
+    assert_eq!(code.value(), 0);
+    assert!(passed.get(), "API UI test assertions must have executed");
+}
+
+/// Reproduces the exact `main.rs` production lifecycle: `BanyuxFilesWindow` is dropped
+/// at the end of `connect_activate`, and real user clicks fire asynchronously afterwards.
+fn run_real_widget_clicks_after_activate_drop(core: &FileManagerCore, workspace: &Path) {
+    let app = Application::builder()
+        .application_id("org.banyux.FileManager.UiTestRealClicks")
+        .flags(ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let clicks_verified = Rc::new(Cell::new(false));
+    let clicks_verified_c = clicks_verified.clone();
+    let probe_holder: Rc<std::cell::RefCell<Option<std::rc::Weak<()>>>> =
+        Rc::new(std::cell::RefCell::new(None));
+    let probe_holder_c = probe_holder.clone();
+    let core_c = core.clone();
+    let ws = workspace.to_path_buf();
+
+    app.connect_activate(move |gtk_app| {
+        let probe = {
+            let win = BanyuxFilesWindow::build(
+                gtk_app,
+                core_c.clone(),
+                vec![VirtualLocation::Filesystem(ws.clone())],
+            );
+            let p = win.alive_probe();
+            win.present();
+            p
+            // `win` drops right here at block end, identical to `main.rs`!
+        };
+        assert!(
+            probe.upgrade().is_some(),
+            "WindowState must remain alive while GTK ApplicationWindow is open"
+        );
+        *probe_holder_c.borrow_mut() = Some(probe);
+
+        let app_ref = gtk_app.clone();
+        let verified = clicks_verified_c.clone();
+        let ws_path = ws.clone();
+        let core_inner = core_c.clone();
+
+        glib::timeout_add_local(Duration::from_millis(90), move || {
+            let gtk_win = app_ref
+                .active_window()
+                .expect("active GTK window must still exist");
+
+            // 1. Clicking segmented view switcher buttons ("Details", "Compact", "Icons") must work!
+            let details_btn =
+                find_button_by_label(&gtk_win, "Details").expect("find Details button");
+            details_btn.emit_clicked();
+            assert!(
+                details_btn.has_css_class("active-seg"),
+                "Clicking 'Details' button had no effect (dead signal handler after activate drop!)"
+            );
+
+            let compact_btn =
+                find_button_by_label(&gtk_win, "Compact").expect("find Compact button");
+            compact_btn.emit_clicked();
+            assert!(
+                compact_btn.has_css_class("active-seg"),
+                "Clicking 'Compact' button must switch view to Compact"
+            );
+
+            let icons_btn = find_button_by_label(&gtk_win, "Icons").expect("find Icons button");
+            icons_btn.emit_clicked();
+            assert!(
+                icons_btn.has_css_class("active-seg"),
+                "Clicking 'Icons' button must switch view back to Icons"
+            );
+
+            // 2. Clicking "Split" button must toggle Dual-Pane Split View!
+            let split_btn = find_button_by_label(&gtk_win, "Split").expect("find Split button");
+            split_btn.emit_clicked();
+            assert!(
+                split_btn.has_css_class("bx-primary-btn"),
+                "Clicking 'Split' button must activate dual-pane split view"
+            );
+            split_btn.emit_clicked();
+            assert!(
+                !split_btn.has_css_class("bx-primary-btn"),
+                "Clicking 'Split' button again must close dual-pane split view"
+            );
+
+            // 3. Double-clicking / activating folder item 0 ("Documents") in GridView must navigate!
+            let gv = find_first_visible_gridview(&gtk_win).expect("find visible Icons GridView");
+            gv.emit_by_name::<()>("activate", &[&0u32]);
+            assert_eq!(
+                gtk_win.title().as_deref(),
+                Some("Documents - BANYUX File Manager"),
+                "Activating folder card in GridView must navigate into Documents"
+            );
+
+            // 4. Clicking "Parent Folder (Alt+Up)" and "Back (Alt+Left)" toolbar buttons must navigate!
+            let up_btn = find_button_by_tooltip(&gtk_win, "Parent Folder").expect("find Up button");
+            up_btn.emit_clicked();
+            assert_eq!(
+                gtk_win.title().as_deref(),
+                Some("Workspace - BANYUX File Manager"),
+                "Clicking Up button must navigate to parent Workspace"
+            );
+
+            let back_btn =
+                find_button_by_tooltip(&gtk_win, "Back (Alt+Left)").expect("find Back button");
+            back_btn.emit_clicked();
+            assert_eq!(
+                gtk_win.title().as_deref(),
+                Some("Documents - BANYUX File Manager"),
+                "Clicking Back button must return to Documents"
+            );
+
+            // 5. Clicking "Home" in the Places Sidebar must navigate to Home!
+            let home_place_btn =
+                find_button_by_label(&gtk_win, "Home").expect("find sidebar Home button");
+            home_place_btn.emit_clicked();
+            assert_eq!(
+                gtk_win.title().as_deref(),
+                Some("home - BANYUX File Manager"),
+                "Clicking Home in sidebar must navigate to user home directory"
+            );
+
+            // 6. Clicking "Edit Location Path" and pressing Enter in Location Entry must navigate!
+            let edit_path_btn = find_button_by_tooltip(&gtk_win, "Edit Location Path")
+                .expect("find Edit Location Path button");
+            edit_path_btn.emit_clicked();
+            let loc_entry = find_location_entry(&gtk_win).expect("find location Entry");
+            loc_entry.set_text(&ws_path.to_string_lossy());
+            loc_entry.emit_activate();
+            assert_eq!(
+                gtk_win.title().as_deref(),
+                Some("Workspace - BANYUX File Manager"),
+                "Submitting path in Location Entry must navigate to Workspace"
+            );
+
+            // 7. Clicking Search toggle button must open the Search Bar!
+            let search_toggle_btn = find_button_by_tooltip(&gtk_win, "Search Files")
+                .expect("find Search toggle button");
+            search_toggle_btn.emit_clicked();
+            let search_bar =
+                find_widget_with_css(&gtk_win, "bx-search-bar").expect("find bx-search-bar");
+            assert!(
+                search_bar.is_visible(),
+                "Clicking Search button must reveal collapsible search bar"
+            );
+            // Close search bar again so normal folder listing is active
+            search_toggle_btn.emit_clicked();
+            assert!(!search_bar.is_visible());
+
+            // 8. Clicking Hamburger Menu ("Menu, Sorting & Settings") and Transfers button must open popovers cleanly (even repeatedly)!
+            let menu_btn = find_button_by_tooltip(&gtk_win, "Menu, Sorting & Settings")
+                .expect("find Menu button");
+            menu_btn.emit_clicked();
+            menu_btn.emit_clicked();
+
+            let transfers_btn =
+                find_button_by_label(&gtk_win, "Transfers").expect("find Transfers button");
+            transfers_btn.emit_clicked();
+            transfers_btn.emit_clicked();
+
+            // 9. Clicking "+" Zoom In button in Status Bar must update icon_size_px in config!
+            let before_px = core_inner.config().icon_size_px;
+            let zoom_in_btn = find_button_by_tooltip(&gtk_win, "Increase Icon Size")
+                .expect("find Increase Icon Size button");
+            zoom_in_btn.emit_clicked();
+            assert_eq!(
+                core_inner.config().icon_size_px,
+                (before_px + 8).min(128),
+                "Clicking '+' Zoom In button must increase icon size"
+            );
+
+            // 10. Clicking a 5-Star Rating button in InfoPreviewPanel must persist metadata!
+            let mut all_widgets = Vec::new();
+            collect_widgets(gtk_win.upcast_ref::<Widget>(), &mut all_widgets);
+            let star_btns: Vec<Button> = all_widgets
+                .into_iter()
+                .filter_map(|w| w.downcast::<Button>().ok())
+                .filter(|b| b.has_css_class("bx-star-btn"))
+                .collect();
+            assert_eq!(
+                star_btns.len(),
+                5,
+                "InfoPreviewPanel must render 5 interactive star rating buttons"
+            );
+            star_btns[3].emit_clicked(); // 4 stars on current folder (`ws_path`)
+            assert!(
+                star_btns[3].has_css_class("star-on"),
+                "Clicking 4th star button must highlight stars 1..=4"
+            );
+            let saved_ann =
+                files_core::metadata::read_item_annotation(Some(&core_inner.db), &ws_path);
+            assert_eq!(
+                saved_ann.rating, 4,
+                "Clicking 4th star must persist rating=4 to xattr/SQLite"
+            );
+
+            // 11. Clicking "+" New Tab button and "Close Tab" button must manage tabs live!
+            let new_tab_btn =
+                find_button_by_tooltip(&gtk_win, "New Tab").expect("find New Tab button");
+            new_tab_btn.emit_clicked();
+            let close_tab_btn = find_button_by_tooltip(&gtk_win, "Close Tab")
+                .expect("Clicking '+' New Tab button must open an additional closable tab");
+            close_tab_btn.emit_clicked();
+            assert!(
+                find_button_by_tooltip(&gtk_win, "Close Tab").is_none(),
+                "Clicking Close Tab button must return to single-tab state"
+            );
+
+            verified.set(true);
+            gtk_win.close();
+            glib::ControlFlow::Break
+        });
+    });
+
+    let code = app.run_with_args(&["banyux-files-ui-clicks-test"]);
+    pump_events_for(30);
+    assert_eq!(code.value(), 0);
+    assert!(
+        clicks_verified.get(),
+        "Real widget click assertions must have completed"
+    );
+    let weak_probe = probe_holder
+        .borrow()
+        .clone()
+        .expect("alive_probe must be recorded");
+    assert!(
+        weak_probe.upgrade().is_none(),
+        "WindowState must be completely dropped on window close (zero reference-cycle leak)"
+    );
 }
 
 fn main() {
@@ -67,96 +466,13 @@ fn main() {
     );
     let core = FileManagerCore::initialize(paths).expect("init core");
 
-    let app = Application::builder()
-        .application_id("org.banyux.FileManager.UiTest")
-        .flags(ApplicationFlags::NON_UNIQUE)
-        .build();
+    run_programmatic_api_suite(&core, &workspace, &sub_docs);
+    run_real_widget_clicks_after_activate_drop(&core, &workspace);
 
-    let passed = Rc::new(Cell::new(false));
-    let passed_clone = passed.clone();
-    let core_check = core.clone();
-    let workspace_clone = workspace.clone();
-    let sub_docs_clone = sub_docs.clone();
-
-    app.connect_activate(move |gtk_app| {
-        let win = BanyuxFilesWindow::build(
-            gtk_app,
-            core.clone(),
-            vec![VirtualLocation::Filesystem(workspace_clone.clone())],
-        );
-        win.present();
-        pump_events_for(80);
-
-        // 1. Verify initial directory listing (Documents, notes.txt, alpha.rs, broken_link)
-        assert_eq!(
-            win.active_entry_count(),
-            4,
-            "expected 4 visible entries in workspace"
-        );
-        assert_eq!(win.tab_count(), 1);
-        assert!(!win.is_split_active());
-
-        // 2. Switch across all 3 virtualized view modes
-        win.set_view_mode(ViewMode::Icons);
-        pump_events_for(40);
-        win.set_view_mode(ViewMode::Compact);
-        pump_events_for(40);
-        win.set_view_mode(ViewMode::Details);
-        pump_events_for(40);
-
-        // 3. Selection & Info/Preview panel update
-        win.select_first_item();
-        pump_events_for(40);
-
-        // 4. Navigate into child directory
-        win.navigate_to(VirtualLocation::Filesystem(sub_docs_clone.clone()));
-        pump_events_for(50);
-        assert_eq!(win.active_entry_count(), 1, "expected 1 file in Documents");
-
-        // 5. Multi-tab create, close, and reopen closed tab
-        win.new_tab(Some(VirtualLocation::Filesystem(workspace_clone.clone())));
-        pump_events_for(50);
-        assert_eq!(win.tab_count(), 2);
-        win.close_current_tab();
-        pump_events_for(40);
-        assert_eq!(win.tab_count(), 1);
-        win.reopen_closed_tab();
-        pump_events_for(50);
-        assert_eq!(win.tab_count(), 2);
-
-        // 6. Dolphin-inspired F3 Dual-Pane Split View
-        win.toggle_split_view();
-        pump_events_for(50);
-        assert!(win.is_split_active(), "split view must be active");
-        win.switch_split_focus();
-        pump_events_for(30);
-        win.toggle_split_view();
-        pump_events_for(40);
-        assert!(!win.is_split_active(), "split view must close cleanly");
-
-        // 7. Async Search execution
-        win.navigate_to(VirtualLocation::Filesystem(workspace_clone.clone()));
-        pump_events_for(40);
-        win.open_search_with_query("quarterly_report");
-        pump_events_for(260);
-        assert_eq!(
-            win.active_entry_count(),
-            1,
-            "async recursive search must find quarterly_report.md"
-        );
-
-        passed_clone.set(true);
-        win.gtk_window().close();
-    });
-
-    let code = app.run_with_args(&["banyux-files-ui-test"]);
-    assert_eq!(code.value(), 0);
-    assert!(passed.get(), "UI test assertions must have executed");
-
-    let persisted_tabs = core_check.db.load_tab_session().expect("load_tab_session");
+    let persisted_tabs = core.db.load_tab_session().expect("load_tab_session");
     assert!(
         !persisted_tabs.is_empty(),
         "tab session must persist on close"
     );
-    println!("gtk_ui_lifecycle_tests: ALL UI ASSERTIONS PASSED");
+    println!("gtk_ui_lifecycle_tests: ALL API AND REAL WIDGET CLICK ASSERTIONS PASSED");
 }
