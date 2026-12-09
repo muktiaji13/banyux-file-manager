@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgSlate" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1b212e"/>
+      <stop offset="100%" stop-color="#12161f"/>
+    </linearGradient>
+    <linearGradient id="folderBack" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#1e3a8a"/>
+    </linearGradient>
+    <linearGradient id="folderFront" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+  </defs>
+
+  <!-- App Icon Squircle Base -->
+  <rect x="16" y="16" width="224" height="224" rx="48" fill="url(#bgSlate)" stroke="#2e384d" stroke-width="4"/>
+
+  <!-- Folder Back Tab -->
+  <path d="M48 76 C48 67.16 55.16 60 64 60 L106 60 C111.5 60 116.6 62.8 119.5 67.5 L127 79 L192 79 C200.84 79 208 86.16 208 95 L208 180 C208 188.84 200.84 196 192 196 L64 196 C55.16 196 48 188.84 48 180 Z"
+        fill="url(#folderBack)"/>
+
+  <!-- Inner Document Preview Card -->
+  <rect x="64" y="84" width="128" height="44" rx="8" fill="#f1f5f9" opacity="0.95"/>
+  <rect x="76" y="95" width="46" height="5" rx="2.5" fill="#2563eb" opacity="0.65"/>
+  <rect x="134" y="95" width="46" height="5" rx="2.5" fill="#64748b" opacity="0.45"/>
+
+  <!-- Folder Front Pocket -->
+  <rect x="44" y="102" width="168" height="96" rx="16" fill="url(#folderFront)" stroke="#60a5fa" stroke-opacity="0.45" stroke-width="2"/>
+
+  <!-- Dolphin-inspired Dual-Pane Split Accent inside Folder Pocket -->
+  <line x1="128" y1="118" x2="128" y2="182" stroke="#dbeafe" stroke-opacity="0.38" stroke-width="3" stroke-linecap="round"/>
+  <rect x="64" y="124" width="46" height="7" rx="3.5" fill="#ffffff" opacity="0.90"/>
+  <rect x="64" y="139" width="34" height="6" rx="3" fill="#dbeafe" opacity="0.65"/>
+  <rect x="146" y="124" width="46" height="7" rx="3.5" fill="#ffffff" opacity="0.72"/>
+  <rect x="146" y="139" width="34" height="6" rx="3" fill="#dbeafe" opacity="0.52"/>
+</svg>

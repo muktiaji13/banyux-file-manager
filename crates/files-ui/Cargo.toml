@@ -1,0 +1,23 @@
+[package]
+name = "files-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+files-core = { path = "../files-core" }
+gtk4.workspace = true
+gio.workspace = true
+glib.workspace = true
+gdk-pixbuf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "gtk_ui_lifecycle_tests"
+harness = false

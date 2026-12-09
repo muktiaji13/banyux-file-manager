@@ -1,0 +1,24 @@
+# BANYUX File Manager - Release Verification Checklist
+
+- [x] **Identity & Metadata**: Application name `BANYUX File Manager`, executable `banyux-files`, desktop ID `org.banyux.FileManager`, license `GPL-3.0-or-later`.
+- [x] **Non-Root Enforcement**: Startup guard rejects `geteuid() == 0` with non-zero exit status.
+- [x] **Code Hygiene**:
+  - [x] `cargo fmt --all -- --check` passes cleanly.
+  - [x] `cargo clippy --workspace --all-targets -- -D warnings` passes with zero warnings.
+  - [x] Zero `.unwrap()` or `.expect()` calls in production `crates/*/src` and `apps/*/src`.
+  - [x] Zero em-dash characters anywhere in source code or documentation.
+- [x] **Core Engine Tests (`files-core`)**:
+  - [x] Directory listing, hidden files, natural sorting, symlinks, broken symlinks, and permission errors tested.
+  - [x] Copy, move, rename, bulk rename, duplicate, Freedesktop Trash + restoration, collision handling, cancellation, and no-follow-symlink permanent delete tested.
+  - [x] Back/forward/parent history, multi-tab management, `F3` split view state, and SQLite WAL session persistence tested.
+  - [x] Recursive/filtered search with symlink-loop immunity and cancellation tested.
+  - [x] ZIP/TAR/TAR.GZ/TAR.XZ creation, extraction, corrupt-archive handling, and Zip-Slip/Tar-Slip traversal blocking tested.
+- [x] **Headless Xvfb GTK4 UI Tests (`files-ui`)**:
+  - [x] Main window startup, directory rendering, view mode switching (`Details`, `Icons`, `Compact`), multi-tab lifecycle, `F3` dual-pane split view, search execution, Info/Preview panel selection updates, and clean shutdown verified under `xvfb-run`.
+- [x] **Measured Performance Report**:
+  - [x] Real startup, idle PSS/VmRSS, 1,000-file and 10,000-file listing + virtualized `ListStore` population, thumbnail generation, and recursive search benchmarks recorded in `docs/PERFORMANCE.md`.
+- [x] **Desktop Packaging & Screenshots**:
+  - [x] `org.banyux.FileManager.desktop` passes `desktop-file-validate` with zero warnings or hints.
+  - [x] Scalable SVG + `16x16..512x512` PNG icons generated.
+  - [x] Clean staged `scripts/install.sh` and `scripts/uninstall.sh` round-trip verified.
+  - [x] Live application screenshots captured under `docs/screenshots/`.

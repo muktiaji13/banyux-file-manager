@@ -1,0 +1,17 @@
+Package: banyux-files
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: libc6 (>= 2.38), libgtk-4-1 (>= 4.12), libglib2.0-0t64 | libglib2.0-0 (>= 2.76), libgdk-pixbuf-2.0-0 (>= 2.42), libsqlite3-0 (>= 3.40)
+Recommends: libarchive-tools, xdg-utils, p7zip-full | 7zip
+Maintainer: Mukutist <mukti@banyux.org>
+Homepage: https://github.com/muktiaji13/banyux-file-manager
+Description: Native Rust + GTK4 desktop file manager for BANYUX OS and Linux
+ BANYUX File Manager (banyux-files) is a fast, lightweight Linux desktop file
+ manager inspired by KDE Dolphin workflow productivity with an original BANYUX
+ Executive Cobalt and Graphite Slate interface. Features multi-tab browsing,
+ F3 dual-pane split view, hybrid breadcrumb and path location bar, virtualized
+ details/icon/compact views, background transfer queue, Freedesktop Trash with
+ restoration, async filtered search, bounded thumbnail cache, and hardened
+ archive integration.

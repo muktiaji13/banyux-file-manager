@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BANYUX File Manager
+GenericName=File Manager
+Comment=Manage files, folders, archives, and removable drives with dual-pane split view
+Exec=banyux-files %U
+TryExec=banyux-files
+Icon=org.banyux.FileManager
+Terminal=false
+Categories=System;FileTools;FileManager;GTK;
+MimeType=inode/directory;
+Keywords=files;folders;explorer;dolphin;directory;archive;storage;banyux;
+StartupNotify=true
+StartupWMClass=org.banyux.FileManager

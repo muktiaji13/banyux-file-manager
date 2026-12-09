@@ -1,0 +1,33 @@
+# Maintainer: Mukutist <mukti@banyux.org>
+pkgname=banyux-files
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust + GTK4 desktop file manager for BANYUX OS and Linux"
+arch=('x86_64' 'aarch64')
+url="https://github.com/muktiaji13/banyux-file-manager"
+license=('GPL-3.0-or-later')
+depends=('gtk4' 'glib2' 'gdk-pixbuf2' 'sqlite' 'hicolor-icon-theme')
+optdepends=(
+  'libarchive: .tar.xz archive compression and extraction via bsdtar'
+  '7zip: optional .7z archive extraction and inspection'
+  'xdg-utils: fallback desktop file opening'
+)
+makedepends=('cargo' 'librsvg')
+source=()
+sha256sums=()
+
+build() {
+  cd "${startdir}/../.."
+  CARGO_TARGET_DIR=target cargo build --release --locked -p banyux-files
+}
+
+check() {
+  cd "${startdir}/../.."
+  CARGO_TARGET_DIR=target cargo test --release --locked -p files-core
+}
+
+package() {
+  cd "${startdir}/../.."
+  ./scripts/install.sh --prefix "${pkgdir}/usr" --skip-cache-refresh
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
