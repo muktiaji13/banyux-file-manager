@@ -1,0 +1,46 @@
+name: Release BANYUX File Manager
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK4 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev dpkg-dev
+      - name: Build release binary & packages
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ -z "${VER}" || "${VER}" == "${GITHUB_REF_NAME}" ]]; then
+            VER="0.1.0"
+          fi
+          cargo build --release
+          chmod +x scripts/*.sh
+          PKG_VERSION="${VER}" ./scripts/build-deb.sh
+
+          STAGE_TAR="$(mktemp -d)/banyux-files-${VER}-linux-x86_64"
+          mkdir -p "${STAGE_TAR}/target/release"
+          cp target/release/banyux-files "${STAGE_TAR}/target/release/"
+          cp -r scripts packaging resources README.md LICENSE "${STAGE_TAR}/" 2>/dev/null || true
+          tar -czf "dist/banyux-files-${VER}-linux-x86_64.tar.gz" -C "$(dirname "${STAGE_TAR}")" "$(basename "${STAGE_TAR}")"
+          (cd dist && sha256sum * > SHA256SUMS)
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/SHA256SUMS
