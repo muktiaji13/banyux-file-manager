@@ -530,6 +530,75 @@ scrollbar slider:active,
 scrollbar > range > trough > slider:active {
   background-color: @accent_primary;
 }
+
+/* Unified BANYUX Popover / Context Menu / Top-Left View Menu Styling */
+popover,
+popover.background {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+
+popover > contents,
+popover.background > contents {
+  background-image: none;
+  background-color: @bg_toolbar;
+  color: @fg_primary;
+  border: 1px solid @border_strong;
+  border-radius: 2px;
+  padding: 6px;
+  margin: 0;
+  box-shadow: none;
+}
+
+popover > arrow,
+popover.background > arrow {
+  background-image: none;
+  background-color: @bg_toolbar;
+  border: 1px solid @border_strong;
+  box-shadow: none;
+}
+
+popover separator {
+  background-color: @border_subtle;
+  min-height: 1px;
+  margin: 4px 2px;
+}
+
+popover button {
+  background-image: none;
+  background-color: transparent;
+  color: @fg_primary;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 5px 10px;
+  min-height: 28px;
+}
+
+popover button:hover {
+  background-color: alpha(@accent_primary, 0.18);
+  border-color: alpha(@accent_border, 0.35);
+  color: @fg_primary;
+}
+
+popover button.bx-menu-active {
+  background-color: @accent_soft;
+  border-color: @accent_border;
+  color: @accent_text;
+  font-weight: 700;
+}
+
+popover button.bx-danger-btn {
+  color: @danger_color;
+}
+
+popover button.bx-danger-btn:hover {
+  background-color: alpha(@danger_color, 0.16);
+  border-color: alpha(@danger_color, 0.35);
+}
 "#;
 
 thread_local! {

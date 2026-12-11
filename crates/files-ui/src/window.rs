@@ -25,7 +25,8 @@ use files_core::desktop::{
     parse_freedesktop_recently_used_xbel, unmount_device_by_path,
 };
 use files_core::fs_listing::{
-    format_bytes, inspect_path, query_disk_space, read_directory, sort_entries, FileEntry,
+    format_bytes, inspect_path, query_disk_space, read_directory, sort_entries, DirectorySnapshot,
+    FileEntry,
 };
 use files_core::navigation::{
     build_breadcrumbs, parse_location_input, ActivePane, VirtualLocation, WorkspaceTabs,
@@ -53,7 +54,7 @@ use gtk4::{
     PolicyType, Popover, ProgressBar, PropagationPhase, ScrolledWindow, Separator, Stack,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::AtomicBool;
@@ -69,6 +70,16 @@ enum ClipboardMode {
 struct InternalClipboard {
     paths: Vec<PathBuf>,
     mode: Option<ClipboardMode>,
+}
+
+#[derive(Clone)]
+struct CachedDirSnapshot {
+    dir_mtime: Option<SystemTime>,
+    show_hidden: bool,
+    sort_key: SortKey,
+    sort_order: SortOrder,
+    folders_first: bool,
+    snap: DirectorySnapshot,
 }
 
 #[derive(Clone)]
@@ -97,7 +108,9 @@ struct WindowState {
     btn_split: Button,
     btn_transfers: Button,
     btn_info: Button,
+    btn_view_menu: Button,
     btn_menu: Button,
+    view_popover: RefCell<Option<Popover>>,
     menu_popover: RefCell<Option<Popover>>,
     transfer_popover: RefCell<Option<Popover>>,
     split_ops_box: GtkBox,
@@ -127,7 +140,9 @@ struct WindowState {
     recent_box: GtkBox,
     bookmarks_box: GtkBox,
     devices_box: GtkBox,
+    sidebar_nav_buttons: RefCell<Vec<(VirtualLocation, Button)>>,
     sidebar_context_pop: RefCell<Option<Popover>>,
+    dir_cache: RefCell<HashMap<PathBuf, CachedDirSnapshot>>,
     split_paned: Paned,
     primary_pane: RefCell<Option<FilePaneView>>,
     secondary_pane: RefCell<Option<FilePaneView>>,
@@ -204,6 +219,15 @@ impl BanyuxFilesWindow {
         let btn_sidebar_toggle = Button::from_icon_name("sidebar-show-symbolic");
         btn_sidebar_toggle.set_tooltip_text(Some("Toggle Places Sidebar (F9)"));
         header.pack_start(&btn_sidebar_toggle);
+
+        // Prominent top-left View / Sort / Show Hidden Files menu (where users expect View options)
+        let btn_view_menu = Button::new();
+        let view_btn_box = GtkBox::new(Orientation::Horizontal, 5);
+        view_btn_box.append(&Image::from_icon_name("view-sort-ascending-symbolic"));
+        view_btn_box.append(&Label::new(Some("View")));
+        btn_view_menu.set_child(Some(&view_btn_box));
+        btn_view_menu.set_tooltip_text(Some("View Mode, Sort By & Hidden Files"));
+        header.pack_start(&btn_view_menu);
 
         let btn_menu = Button::from_icon_name("open-menu-symbolic");
         btn_menu.set_tooltip_text(Some("Menu, Sorting & Settings"));
@@ -552,7 +576,9 @@ impl BanyuxFilesWindow {
             btn_split,
             btn_transfers,
             btn_info: btn_info.clone(),
+            btn_view_menu,
             btn_menu,
+            view_popover: RefCell::new(None),
             menu_popover: RefCell::new(None),
             transfer_popover: RefCell::new(None),
             split_ops_box,
@@ -578,7 +604,9 @@ impl BanyuxFilesWindow {
             recent_box,
             bookmarks_box,
             devices_box,
+            sidebar_nav_buttons: RefCell::new(Vec::new()),
             sidebar_context_pop: RefCell::new(None),
+            dir_cache: RefCell::new(HashMap::new()),
             split_paned,
             primary_pane: RefCell::new(None),
             secondary_pane: RefCell::new(None),
@@ -618,7 +646,6 @@ impl BanyuxFilesWindow {
         );
         handle.wire_keyboard_shortcuts();
         handle.wire_volume_monitor();
-        handle.refresh_sidebar();
         handle.refresh_all();
 
         // Anchor strong `Rc<WindowState>` lifetime to the GTK `ApplicationWindow` so all
@@ -680,7 +707,7 @@ impl BanyuxFilesWindow {
             .active_pane_state_mut()
             .navigate_to(loc);
         self.persist_session();
-        self.refresh_all();
+        self.refresh_navigation_fast();
     }
 
     pub fn toggle_split_view(&self) {
@@ -707,7 +734,7 @@ impl BanyuxFilesWindow {
         let target = loc.unwrap_or_else(|| self.active_location());
         self.inner.tabs.borrow_mut().open_tab(target);
         self.persist_session();
-        self.refresh_all();
+        self.refresh_navigation_fast();
     }
 
     pub fn close_current_tab(&self) {
@@ -726,7 +753,7 @@ impl BanyuxFilesWindow {
                 .is_some()
             {
                 self.persist_session();
-                self.refresh_all();
+                self.refresh_navigation_fast();
             }
         }
     }
@@ -986,6 +1013,15 @@ impl BanyuxFilesWindow {
             btn_new_folder.connect_clicked(move |_| {
                 if let Some(win) = Self::from_weak(&w) {
                     win.prompt_new_folder();
+                }
+            });
+        }
+        // Top-left View / Sort / Hidden Files Menu
+        {
+            let w = self.downgrade();
+            self.inner.btn_view_menu.connect_clicked(move |btn| {
+                if let Some(win) = Self::from_weak(&w) {
+                    win.open_view_menu(btn);
                 }
             });
         }
@@ -1303,6 +1339,10 @@ impl BanyuxFilesWindow {
     }
 
     fn teardown_popovers_and_monitors(&self) {
+        if let Some(prev) = self.inner.view_popover.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
+        }
         if let Some(prev) = self.inner.menu_popover.borrow_mut().take() {
             prev.popdown();
             prev.unparent();
@@ -1326,6 +1366,185 @@ impl BanyuxFilesWindow {
         *self.inner.volume_monitor_hold.borrow_mut() = None;
     }
 
+    fn open_view_menu(&self, anchor: &Button) {
+        if let Some(prev) = self.inner.view_popover.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
+        }
+        let pop = Popover::new();
+        pop.set_parent(anchor);
+        pop.set_has_arrow(false);
+
+        let vbox = GtkBox::new(Orientation::Vertical, 2);
+        vbox.set_margin_top(4);
+        vbox.set_margin_bottom(4);
+        vbox.set_margin_start(4);
+        vbox.set_margin_end(4);
+        vbox.set_width_request(264);
+
+        let add_row = |icon: &str, text: &str, active: bool, cb: Box<dyn Fn()>| {
+            let btn = build_popover_menu_button(icon, text);
+            if active {
+                btn.add_css_class("bx-menu-active");
+            }
+            let p_c = pop.clone();
+            btn.connect_clicked(move |_| {
+                p_c.popdown();
+                cb();
+            });
+            vbox.append(&btn);
+        };
+
+        let mode_head = Label::new(Some("VIEW MODE"));
+        mode_head.add_css_class("bx-section-title");
+        mode_head.set_xalign(0.0);
+        vbox.append(&mode_head);
+
+        let cur_mode = self.inner.view_mode.get();
+        for (mode, icon, label) in [
+            (ViewMode::Icons, "view-grid-symbolic", "Icons (Ctrl+1)"),
+            (
+                ViewMode::Compact,
+                "view-list-symbolic",
+                "Compact (Ctrl+2)",
+            ),
+            (
+                ViewMode::Details,
+                "view-columns-symbolic",
+                "Details (Ctrl+3)",
+            ),
+        ] {
+            let w = self.downgrade();
+            add_row(
+                icon,
+                label,
+                cur_mode == mode,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.set_view_mode(mode);
+                    }
+                }),
+            );
+        }
+
+        vbox.append(&Separator::new(Orientation::Horizontal));
+
+        let sort_head = Label::new(Some("SORT BY"));
+        sort_head.add_css_class("bx-section-title");
+        sort_head.set_xalign(0.0);
+        vbox.append(&sort_head);
+
+        let cur_sk = self.inner.sort_key.get();
+        for (sk, label) in [
+            (SortKey::Name, "Name"),
+            (SortKey::Size, "Size"),
+            (SortKey::Type, "Type"),
+            (SortKey::Modified, "Modified Date"),
+        ] {
+            let icon = if cur_sk == sk {
+                "object-select-symbolic"
+            } else {
+                "view-sort-ascending-symbolic"
+            };
+            let w = self.downgrade();
+            add_row(
+                icon,
+                label,
+                cur_sk == sk,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.inner.sort_key.set(sk);
+                        win.refresh_all();
+                    }
+                }),
+            );
+        }
+
+        let cur_ord = self.inner.sort_order.get();
+        for (ord, icon, label) in [
+            (
+                SortOrder::Ascending,
+                "view-sort-ascending-symbolic",
+                "Ascending",
+            ),
+            (
+                SortOrder::Descending,
+                "view-sort-descending-symbolic",
+                "Descending",
+            ),
+        ] {
+            let w = self.downgrade();
+            add_row(
+                icon,
+                label,
+                cur_ord == ord,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.inner.sort_order.set(ord);
+                        win.refresh_all();
+                    }
+                }),
+            );
+        }
+
+        vbox.append(&Separator::new(Orientation::Horizontal));
+
+        let vis_head = Label::new(Some("DISPLAY"));
+        vis_head.add_css_class("bx-section-title");
+        vis_head.set_xalign(0.0);
+        vbox.append(&vis_head);
+
+        let showing_hidden = self.inner.core.config().show_hidden_files;
+        {
+            let w = self.downgrade();
+            let hidden_txt = if showing_hidden {
+                "Show Hidden Files (On) (Ctrl+H)"
+            } else {
+                "Show Hidden Files (Ctrl+H)"
+            };
+            add_row(
+                "view-reveal-symbolic",
+                hidden_txt,
+                showing_hidden,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.toggle_hidden_files();
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_row(
+                "zoom-in-symbolic",
+                "Increase Icon Size",
+                false,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.adjust_icon_zoom(12);
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_row(
+                "zoom-out-symbolic",
+                "Decrease Icon Size",
+                false,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.adjust_icon_zoom(-12);
+                    }
+                }),
+            );
+        }
+
+        pop.set_child(Some(&vbox));
+        *self.inner.view_popover.borrow_mut() = Some(pop.clone());
+        pop.popup();
+    }
+
     fn open_workspace_menu(&self, anchor: &Button) {
         if let Some(prev) = self.inner.menu_popover.borrow_mut().take() {
             prev.popdown();
@@ -1333,16 +1552,17 @@ impl BanyuxFilesWindow {
         }
         let pop = Popover::new();
         pop.set_parent(anchor);
+        pop.set_has_arrow(false);
 
         let vbox = GtkBox::new(Orientation::Vertical, 2);
-        vbox.set_margin_top(8);
-        vbox.set_margin_bottom(8);
-        vbox.set_margin_start(8);
-        vbox.set_margin_end(8);
-        vbox.set_width_request(240);
+        vbox.set_margin_top(4);
+        vbox.set_margin_bottom(4);
+        vbox.set_margin_start(4);
+        vbox.set_margin_end(4);
+        vbox.set_width_request(264);
 
         let add_menu_row = |icon: &str, text: &str, cb: Box<dyn Fn()>| {
-            let btn = build_sidebar_row_button(icon, text);
+            let btn = build_popover_menu_button(icon, text);
             let p_c = pop.clone();
             btn.connect_clicked(move |_| {
                 p_c.popdown();
@@ -1372,7 +1592,7 @@ impl BanyuxFilesWindow {
                     if let Some(win) = Self::from_weak(&w) {
                         win.inner.tabs.borrow_mut().duplicate_current_tab();
                         win.persist_session();
-                        win.refresh_all();
+                        win.refresh_navigation_fast();
                     }
                 }),
             );
@@ -1597,13 +1817,13 @@ impl BanyuxFilesWindow {
                     gdk::Key::Tab | gdk::Key::Page_Down => {
                         win.inner.tabs.borrow_mut().cycle(1);
                         win.persist_session();
-                        win.refresh_all();
+                        win.refresh_navigation_fast();
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::Page_Up => {
                         win.inner.tabs.borrow_mut().cycle(-1);
                         win.persist_session();
-                        win.refresh_all();
+                        win.refresh_navigation_fast();
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::_1 => {
@@ -1639,7 +1859,7 @@ impl BanyuxFilesWindow {
                     gdk::Key::ISO_Left_Tab | gdk::Key::Tab => {
                         win.inner.tabs.borrow_mut().cycle(-1);
                         win.persist_session();
-                        win.refresh_all();
+                        win.refresh_navigation_fast();
                         return glib::Propagation::Stop;
                     }
                     _ => {}
@@ -1846,7 +2066,7 @@ impl BanyuxFilesWindow {
             .is_some();
         if moved {
             self.persist_session();
-            self.refresh_all();
+            self.refresh_navigation_fast();
         }
     }
 
@@ -1863,7 +2083,7 @@ impl BanyuxFilesWindow {
             .is_some();
         if moved {
             self.persist_session();
-            self.refresh_all();
+            self.refresh_navigation_fast();
         }
     }
 
@@ -1880,7 +2100,7 @@ impl BanyuxFilesWindow {
             .is_some();
         if moved {
             self.persist_session();
-            self.refresh_all();
+            self.refresh_navigation_fast();
         }
     }
 
@@ -1893,7 +2113,7 @@ impl BanyuxFilesWindow {
                 .db
                 .push_closed_tab(&pri, sec.as_deref(), split);
             self.persist_session();
-            self.refresh_all();
+            self.refresh_navigation_fast();
         }
     }
 
@@ -1938,6 +2158,7 @@ impl BanyuxFilesWindow {
     }
 
     pub fn refresh_sidebar(&self) {
+        self.inner.sidebar_nav_buttons.borrow_mut().clear();
         clear_box(&self.inner.places_box);
         clear_box(&self.inner.remote_box);
         clear_box(&self.inner.recent_box);
@@ -2040,9 +2261,14 @@ impl BanyuxFilesWindow {
             main_btn.set_hexpand(true);
 
             if let Some(ref mp) = dev.mount_path {
-                if VirtualLocation::Filesystem(mp.clone()) == active_loc {
+                let mp_loc = VirtualLocation::Filesystem(mp.clone());
+                if mp_loc == active_loc {
                     main_btn.add_css_class("active-place");
                 }
+                self.inner
+                    .sidebar_nav_buttons
+                    .borrow_mut()
+                    .push((mp_loc, main_btn.clone()));
                 let tip = if dev.total_bytes > 0 {
                     format!(
                         "{} ({})\n{} free of {}",
@@ -2140,6 +2366,10 @@ impl BanyuxFilesWindow {
         if &loc == active_loc {
             row_btn.add_css_class("active-place");
         }
+        self.inner
+            .sidebar_nav_buttons
+            .borrow_mut()
+            .push((loc.clone(), row_btn.clone()));
         let loc_click = loc.clone();
         let w_click = self.downgrade();
         row_btn.connect_clicked(move |_| {
@@ -2317,10 +2547,29 @@ impl BanyuxFilesWindow {
     }
 
     pub fn refresh_all(&self) {
+        self.inner.dir_cache.borrow_mut().clear();
         self.rebuild_tab_strip();
         self.load_panes_from_current_tab();
         self.sync_split_visuals_and_chrome();
         self.refresh_sidebar();
+    }
+
+    fn refresh_navigation_fast(&self) {
+        self.rebuild_tab_strip();
+        self.load_panes_from_current_tab();
+        self.sync_split_visuals_and_chrome();
+        self.update_sidebar_active_highlight();
+    }
+
+    fn update_sidebar_active_highlight(&self) {
+        let active_loc = self.active_location();
+        for (loc, btn) in self.inner.sidebar_nav_buttons.borrow().iter() {
+            if loc == &active_loc {
+                btn.add_css_class("active-place");
+            } else {
+                btn.remove_css_class("active-place");
+            }
+        }
     }
 
     fn refresh_active_pane(&self) {
@@ -2367,7 +2616,7 @@ impl BanyuxFilesWindow {
                     if let Some(win) = Self::from_weak(&w) {
                         if win.inner.tabs.borrow_mut().switch_to(idx) {
                             win.persist_session();
-                            win.refresh_all();
+                            win.refresh_navigation_fast();
                         }
                     }
                 });
@@ -2464,7 +2713,52 @@ impl BanyuxFilesWindow {
         match loc {
             VirtualLocation::Filesystem(dir_path) => {
                 self.install_directory_monitor(dir_path, is_primary);
-                match read_directory(dir_path, cfg.show_hidden_files, sk, so, cfg.folders_first) {
+                let dir_mtime = std::fs::metadata(dir_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                let cached_snap = if let Some(mtime) = dir_mtime {
+                    self.inner.dir_cache.borrow().get(dir_path).and_then(|c| {
+                        if c.dir_mtime == Some(mtime)
+                            && c.show_hidden == cfg.show_hidden_files
+                            && c.sort_key == sk
+                            && c.sort_order == so
+                            && c.folders_first == cfg.folders_first
+                        {
+                            Some(c.snap.clone())
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                let res = if let Some(snap) = cached_snap {
+                    Ok(snap)
+                } else {
+                    match read_directory(dir_path, cfg.show_hidden_files, sk, so, cfg.folders_first)
+                    {
+                        Ok(snap) => {
+                            let mut cache = self.inner.dir_cache.borrow_mut();
+                            if cache.len() >= 32 {
+                                cache.clear();
+                            }
+                            cache.insert(
+                                dir_path.to_path_buf(),
+                                CachedDirSnapshot {
+                                    dir_mtime,
+                                    show_hidden: cfg.show_hidden_files,
+                                    sort_key: sk,
+                                    sort_order: so,
+                                    folders_first: cfg.folders_first,
+                                    snap: snap.clone(),
+                                },
+                            );
+                            Ok(snap)
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                match res {
                     Ok(snap) => {
                         pane.set_entries(loc, &snap.entries, None, None);
                         snap.hidden_omitted
@@ -2619,6 +2913,7 @@ impl BanyuxFilesWindow {
                 glib::timeout_add_local(Duration::from_millis(280), move || {
                     if let Some(win2) = Self::from_weak(&w_tick) {
                         win2.inner.monitor_debounce_armed.set(false);
+                        win2.inner.dir_cache.borrow_mut().clear();
                         if win2.inner.active_search.borrow().is_none()
                             && !win2.is_any_pane_in_search_mode()
                         {
@@ -3617,6 +3912,21 @@ fn build_sidebar_row_button(icon_name: &str, label: &str) -> Button {
     lbl.set_width_chars(1);
     lbl.set_max_width_chars(14);
     lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    row.append(&icon);
+    row.append(&lbl);
+    btn.set_child(Some(&row));
+    btn
+}
+
+fn build_popover_menu_button(icon_name: &str, label: &str) -> Button {
+    let btn = Button::new();
+    btn.add_css_class("bx-place-row");
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    let icon = Image::from_icon_name(icon_name);
+    icon.set_pixel_size(16);
+    let lbl = Label::new(Some(label));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
     row.append(&icon);
     row.append(&lbl);
     btn.set_child(Some(&row));

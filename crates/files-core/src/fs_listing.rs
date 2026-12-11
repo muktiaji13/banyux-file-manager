@@ -293,47 +293,65 @@ pub fn classify_mime_and_category(
         return (ar_mime.to_string(), EntryCategory::Archive);
     }
 
-    let (guessed, _) = gio::content_type_guess(Some(filename), &[]);
-    let raw_mime = guessed.to_string();
-    let mime = if raw_mime == "application/x-zerosize" || raw_mime == "application/octet-stream" {
-        match ext {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "svg" => "image/svg+xml",
-            "bmp" => "image/bmp",
-            "ico" => "image/vnd.microsoft.icon",
-            "pdf" => "application/pdf",
-            "rs" => "text/rust",
-            "md" => "text/markdown",
-            "toml" => "application/toml",
-            "json" => "application/json",
-            "yaml" | "yml" => "application/yaml",
-            "txt" | "log" | "conf" | "ini" => "text/plain",
-            "sh" => "application/x-shellscript",
-            "py" => "text/x-python",
-            "js" => "text/javascript",
-            "ts" | "tsx" => "text/typescript",
-            "css" => "text/css",
-            "html" => "text/html",
-            "xml" => "application/xml",
-            "c" | "h" => "text/x-csrc",
-            "cpp" | "hpp" => "text/x-c++src",
-            "go" => "text/x-go",
-            "sql" => "application/sql",
-            "mp3" => "audio/mpeg",
-            "flac" => "audio/flac",
-            "ogg" | "opus" => "audio/ogg",
-            "wav" => "audio/wav",
-            "mp4" => "video/mp4",
-            "mkv" => "video/x-matroska",
-            "webm" => "video/webm",
-            _ => "application/octet-stream",
-        }
-        .to_string()
+    let fast_mime = match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/vnd.microsoft.icon"),
+        "pdf" => Some("application/pdf"),
+        "rs" => Some("text/rust"),
+        "md" => Some("text/markdown"),
+        "toml" => Some("application/toml"),
+        "json" => Some("application/json"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "txt" | "log" | "conf" | "ini" | "cfg" => Some("text/plain"),
+        "csv" => Some("text/csv"),
+        "sh" | "bash" | "zsh" => Some("application/x-shellscript"),
+        "py" => Some("text/x-python"),
+        "js" | "mjs" | "cjs" => Some("text/javascript"),
+        "ts" | "tsx" => Some("text/typescript"),
+        "css" => Some("text/css"),
+        "html" | "htm" => Some("text/html"),
+        "xml" => Some("application/xml"),
+        "c" | "h" => Some("text/x-csrc"),
+        "cpp" | "hpp" | "cc" => Some("text/x-c++src"),
+        "go" => Some("text/x-go"),
+        "java" => Some("text/x-java"),
+        "sql" => Some("application/sql"),
+        "mp3" => Some("audio/mpeg"),
+        "flac" => Some("audio/flac"),
+        "ogg" | "opus" => Some("audio/ogg"),
+        "wav" => Some("audio/wav"),
+        "m4a" | "aac" => Some("audio/mp4"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mkv" => Some("video/x-matroska"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "avi" => Some("video/x-msvideo"),
+        "deb" => Some("application/vnd.debian.binary-package"),
+        "rpm" => Some("application/x-rpm"),
+        "iso" => Some("application/x-cd-image"),
+        "appimage" => Some("application/x-executable"),
+        "doc" | "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" | "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" | "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "bin" => Some("application/octet-stream"),
+        _ => None,
+    };
+
+    let mime = if let Some(m) = fast_mime {
+        m.to_string()
     } else {
-        raw_mime
+        let (guessed, _) = gio::content_type_guess(Some(filename), &[]);
+        let raw_mime = guessed.to_string();
+        if raw_mime == "application/x-zerosize" || raw_mime == "application/octet-stream" {
+            "application/octet-stream".to_string()
+        } else {
+            raw_mime
+        }
     };
 
     let category = if mime.starts_with("image/")
@@ -549,7 +567,9 @@ pub fn read_directory(
         entries.push(entry);
     }
 
-    if entries.len() <= 400 {
+    // Also treat `.deb`, `.zst`, `.bz2` as archives if not already caught above
+    let dir_count = entries.iter().filter(|e| e.is_dir).count();
+    if entries.len() <= 160 && dir_count <= 24 {
         for entry in &mut entries {
             if entry.is_dir {
                 entry.folder_item_count = count_dir_items_fast(&entry.path, show_hidden);

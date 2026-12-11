@@ -45,6 +45,12 @@ install -Dm755 "${BIN_SOURCE}" "${PREFIX}/bin/banyux-files"
 install -Dm644 \
   "${REPO_ROOT}/packaging/desktop/org.banyux.FileManager.desktop" \
   "${PREFIX}/share/applications/org.banyux.FileManager.desktop"
+if [[ "${PREFIX}" != "/usr" && "${PREFIX}" != */usr ]]; then
+  sed -i "s|^Exec=banyux-files|Exec=${PREFIX}/bin/banyux-files|g" \
+    "${PREFIX}/share/applications/org.banyux.FileManager.desktop"
+  sed -i "s|^TryExec=banyux-files|TryExec=${PREFIX}/bin/banyux-files|g" \
+    "${PREFIX}/share/applications/org.banyux.FileManager.desktop"
+fi
 
 install -Dm644 \
   "${REPO_ROOT}/resources/icons/hicolor/scalable/apps/org.banyux.FileManager.svg" \

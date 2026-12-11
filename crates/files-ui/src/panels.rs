@@ -12,15 +12,285 @@ use files_core::metadata::{read_item_annotation, write_item_annotation, ItemAnno
 use files_core::preview::{build_selection_information, PreviewPayload};
 use files_core::transfer::TransferStatus;
 use files_core::FileManagerCore;
-use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Entry, Grid, Image, Label, Orientation, Picture, Popover,
-    ProgressBar, ScrolledWindow, Separator, TextView, WrapMode,
+    gdk, glib, Align, Box as GtkBox, Button, Entry, Grid, Image, Label, Orientation, Picture,
+    Popover, ProgressBar, ScrolledWindow, Separator, TextView, WrapMode,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RichIconKey {
+    FolderDefault,
+    FolderDesktop,
+    FolderDocuments,
+    FolderDownloads,
+    FolderMusic,
+    FolderPictures,
+    FolderVideos,
+    FolderProjects,
+    FilePdf,
+    FileArchive,
+    FilePackage,
+    FileImage,
+    FileVideo,
+    FileAudio,
+    FileCodeRust,
+    FileCodeScript,
+    FileCodeData,
+    FileText,
+    FileExecutable,
+    FileGeneric,
+    BrokenSymlink,
+    SpecialDevice,
+}
+
+thread_local! {
+    static RICH_ICON_CACHE: RefCell<HashMap<RichIconKey, gdk::Texture>> =
+        RefCell::new(HashMap::new());
+}
+
+fn folder_svg(tab: &str, body_top: &str, body_bot: &str, emblem_svg: &str) -> String {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="fg" x1="8" y1="18" x2="56" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="{body_top}"/>
+      <stop offset="100%" stop-color="{body_bot}"/>
+    </linearGradient>
+  </defs>
+  <path d="M6 15C6 12.24 8.24 10 11 10H24.2C25.8 10 27.3 10.76 28.24 12.05L31.4 16H53C55.76 16 58 18.24 58 21V24H6V15Z" fill="{tab}"/>
+  <rect x="6" y="19" width="52" height="35" rx="7" fill="url(#fg)"/>
+  <path d="M6 25C6 22.8 7.8 21 10 21H54C56.2 21 58 22.8 58 25V26H6V25Z" fill="#FFFFFF" fill-opacity="0.16"/>
+  {emblem_svg}
+</svg>"##
+    )
+}
+
+fn doc_svg(accent_top: &str, accent_bot: &str, badge: &str, glyph_svg: &str) -> String {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="6" x2="52" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#273248"/>
+      <stop offset="100%" stop-color="#1A2233"/>
+    </linearGradient>
+    <linearGradient id="ac" x1="12" y1="6" x2="52" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="{accent_top}"/>
+      <stop offset="100%" stop-color="{accent_bot}"/>
+    </linearGradient>
+  </defs>
+  <path d="M13 10C13 7.79 14.79 6 17 6H39L51 18V54C51 56.21 49.21 58 47 58H17C14.79 58 13 56.21 13 54V10Z" fill="url(#bg)" stroke="#3B4966" stroke-width="1.5"/>
+  <path d="M39 6L51 18H43C40.79 18 39 16.21 39 14V6Z" fill="url(#ac)"/>
+  <rect x="13" y="6" width="5" height="52" rx="2.5" fill="url(#ac)"/>
+  {glyph_svg}
+  <rect x="20" y="42" width="26" height="11" rx="3.5" fill="url(#ac)"/>
+  <text x="33" y="50.2" text-anchor="middle" font-family="sans-serif" font-size="7.5" font-weight="800" fill="#FFFFFF">{badge}</text>
+</svg>"##
+    )
+}
+
+fn build_rich_svg(key: RichIconKey) -> String {
+    match key {
+        RichIconKey::FolderDefault => folder_svg(
+            "#1D4ED8",
+            "#3B82F6",
+            "#2563EB",
+            r##"<rect x="20" y="34" width="24" height="3.5" rx="1.75" fill="#DBEAFE" fill-opacity="0.55"/>"##,
+        ),
+        RichIconKey::FolderDesktop => folder_svg(
+            "#0369A1",
+            "#38BDF8",
+            "#0284C7",
+            r##"<rect x="23" y="29" width="18" height="12" rx="2" stroke="#E0F2FE" stroke-width="2.2"/><path d="M28 45H36M32 41V45" stroke="#E0F2FE" stroke-width="2.2" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::FolderDocuments => folder_svg(
+            "#1D4ED8",
+            "#60A5FA",
+            "#2563EB",
+            r##"<path d="M25 28H35L39 32V45H25V28Z" stroke="#EFF6FF" stroke-width="2.1" stroke-linejoin="round"/><path d="M28 36H36M28 40H34" stroke="#EFF6FF" stroke-width="2" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::FolderDownloads => folder_svg(
+            "#0F766E",
+            "#2DD4BF",
+            "#0D9488",
+            r##"<path d="M32 28V41M26.5 36.5L32 42L37.5 36.5M25 45H39" stroke="#ECFEFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        ),
+        RichIconKey::FolderMusic => folder_svg(
+            "#6D28D9",
+            "#A78BFA",
+            "#7C3AED",
+            r##"<path d="M28 42V30L39 28V40" stroke="#F5F3FF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="25.5" cy="42.5" r="2.8" fill="#F5F3FF"/><circle cx="36.5" cy="40.5" r="2.8" fill="#F5F3FF"/>"##,
+        ),
+        RichIconKey::FolderPictures => folder_svg(
+            "#047857",
+            "#34D399",
+            "#059669",
+            r##"<rect x="22" y="28" width="20" height="16" rx="2.5" stroke="#ECFDF5" stroke-width="2"/><circle cx="27.5" cy="33" r="1.8" fill="#ECFDF5"/><path d="M23.5 41.5L29 36.5L33 40L36.5 37L40.5 41.5" stroke="#ECFDF5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        ),
+        RichIconKey::FolderVideos => folder_svg(
+            "#BE185D",
+            "#F472B6",
+            "#DB2777",
+            r##"<circle cx="32" cy="36.5" r="8.5" stroke="#FDF2F8" stroke-width="2"/><path d="M29.8 32.8L36.5 36.5L29.8 40.2V32.8Z" fill="#FDF2F8"/>"##,
+        ),
+        RichIconKey::FolderProjects => folder_svg(
+            "#1E40AF",
+            "#38BDF8",
+            "#1D4ED8",
+            r##"<path d="M27.5 32L23 36.5L27.5 41M36.5 32L41 36.5L36.5 41M33.5 30.5L30.5 42.5" stroke="#E0F2FE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        ),
+        RichIconKey::FilePdf => doc_svg(
+            "#F87171",
+            "#DC2626",
+            "PDF",
+            r##"<path d="M24 23C24 23 29 36 39 34C41 33.5 33 28 24 33" stroke="#FCA5A5" stroke-width="2.2" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::FileArchive => doc_svg(
+            "#FBBF24",
+            "#D97706",
+            "ZIP",
+            r##"<path d="M32 16V37" stroke="#FDE68A" stroke-width="2.2" stroke-dasharray="3 2.5"/><rect x="28.5" y="27" width="7" height="8" rx="1.8" fill="#FBBF24"/>"##,
+        ),
+        RichIconKey::FilePackage => doc_svg(
+            "#FB7185",
+            "#E11D48",
+            "PKG",
+            r##"<path d="M32 20L41 25V34L32 39L23 34V25L32 20Z" stroke="#FECDD3" stroke-width="2"/><path d="M23 25L32 30L41 25M32 30V39" stroke="#FECDD3" stroke-width="1.8"/>"##,
+        ),
+        RichIconKey::FileImage => doc_svg(
+            "#34D399",
+            "#059669",
+            "IMG",
+            r##"<rect x="22" y="21" width="22" height="16" rx="2.5" stroke="#A7F3D0" stroke-width="2"/><circle cx="27.5" cy="26.5" r="2" fill="#A7F3D0"/><path d="M23.5 34.5L29 29.5L33.5 33.5L37 30.5L42.5 34.5" stroke="#A7F3D0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        ),
+        RichIconKey::FileVideo => doc_svg(
+            "#A78BFA",
+            "#7C3AED",
+            "VID",
+            r##"<circle cx="33" cy="29" r="8.5" stroke="#DDD6FE" stroke-width="2"/><path d="M30.5 25L37.5 29L30.5 33V25Z" fill="#DDD6FE"/>"##,
+        ),
+        RichIconKey::FileAudio => doc_svg(
+            "#F472B6",
+            "#DB2777",
+            "AUD",
+            r##"<path d="M24 31V27M28 34V24M32 36V22M36 33V25M40 31V27" stroke="#FBCFE8" stroke-width="2.4" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::FileCodeRust => doc_svg(
+            "#FB923C",
+            "#EA580C",
+            "RS",
+            r##"<path d="M28 24L22.5 29.5L28 35M38 24L43.5 29.5L38 35M34.5 23L31.5 36" stroke="#FED7AA" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        ),
+        RichIconKey::FileCodeScript => doc_svg(
+            "#38BDF8",
+            "#0284C7",
+            "CODE",
+            r##"<path d="M27.5 24L22.5 29L27.5 34M38.5 24L43.5 29L38.5 34M34.5 23L31.5 35" stroke="#BAE6FD" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        ),
+        RichIconKey::FileCodeData => doc_svg(
+            "#60A5FA",
+            "#2563EB",
+            "DATA",
+            r##"<path d="M26 23C24 23 24 26 24 27.5C24 29 22 29.5 22 29.5C22 29.5 24 30 24 31.5C24 33 24 36 26 36M40 23C42 23 42 26 42 27.5C42 29 44 29.5 44 29.5C44 29.5 42 30 42 31.5C42 33 42 36 40 36" stroke="#BFDBFE" stroke-width="2" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::FileText => doc_svg(
+            "#38BDF8",
+            "#2563EB",
+            "TXT",
+            r##"<path d="M22 23H42M22 29H42M22 35H34" stroke="#CBD5E1" stroke-width="2.4" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::FileExecutable => doc_svg(
+            "#2DD4BF",
+            "#0D9488",
+            "BIN",
+            r##"<path d="M23 24L29 29L23 34M31 34H41" stroke="#99F6E4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        ),
+        RichIconKey::FileGeneric => doc_svg(
+            "#64748B",
+            "#475569",
+            "FILE",
+            r##"<path d="M23 24H41M23 30H37" stroke="#94A3B8" stroke-width="2.2" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::BrokenSymlink => doc_svg(
+            "#F87171",
+            "#B91C1C",
+            "LINK",
+            r##"<path d="M32 21L41 36H23L32 21Z" stroke="#FECACA" stroke-width="2" stroke-linejoin="round"/><path d="M32 27V31" stroke="#FECACA" stroke-width="2.2" stroke-linecap="round"/>"##,
+        ),
+        RichIconKey::SpecialDevice => doc_svg(
+            "#94A3B8",
+            "#475569",
+            "DEV",
+            r##"<circle cx="32" cy="29" r="6.5" stroke="#CBD5E1" stroke-width="2.2"/>"##,
+        ),
+    }
+}
+
+fn classify_rich_icon(entry: &FileEntry) -> RichIconKey {
+    if entry.is_broken_symlink {
+        return RichIconKey::BrokenSymlink;
+    }
+    if entry.is_dir {
+        return match entry.name.as_str() {
+            "Desktop" => RichIconKey::FolderDesktop,
+            "Documents" => RichIconKey::FolderDocuments,
+            "Downloads" => RichIconKey::FolderDownloads,
+            "Music" => RichIconKey::FolderMusic,
+            "Pictures" => RichIconKey::FolderPictures,
+            "Videos" => RichIconKey::FolderVideos,
+            "Projects" | "src" | ".git" | "SO" => RichIconKey::FolderProjects,
+            _ => RichIconKey::FolderDefault,
+        };
+    }
+
+    let ext = entry
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if matches!(ext.as_str(), "deb" | "rpm" | "apk" | "appimage" | "iso") {
+        return RichIconKey::FilePackage;
+    }
+
+    match entry.category {
+        EntryCategory::Directory => RichIconKey::FolderDefault,
+        EntryCategory::BrokenSymlink => RichIconKey::BrokenSymlink,
+        EntryCategory::SpecialDevice => RichIconKey::SpecialDevice,
+        EntryCategory::Pdf => RichIconKey::FilePdf,
+        EntryCategory::Archive => RichIconKey::FileArchive,
+        EntryCategory::Image => RichIconKey::FileImage,
+        EntryCategory::Video => RichIconKey::FileVideo,
+        EntryCategory::Audio => RichIconKey::FileAudio,
+        EntryCategory::Executable => RichIconKey::FileExecutable,
+        EntryCategory::TextCode => match ext.as_str() {
+            "rs" => RichIconKey::FileCodeRust,
+            "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "csv" => RichIconKey::FileCodeData,
+            "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "sh" | "bash" | "zsh" | "c" | "h"
+            | "cpp" | "hpp" | "go" | "java" | "html" | "htm" | "css" => RichIconKey::FileCodeScript,
+            _ => RichIconKey::FileText,
+        },
+        EntryCategory::RegularFile => RichIconKey::FileGeneric,
+    }
+}
+
+fn load_rich_icon_texture(key: RichIconKey) -> Option<gdk::Texture> {
+    RICH_ICON_CACHE.with(|cache| {
+        if let Some(tex) = cache.borrow().get(&key) {
+            return Some(tex.clone());
+        }
+        let svg = build_rich_svg(key);
+        let bytes = glib::Bytes::from_owned(svg.into_bytes());
+        let tex = gdk::Texture::from_bytes(&bytes).ok()?;
+        cache.borrow_mut().insert(key, tex.clone());
+        Some(tex)
+    })
+}
 
 pub fn make_rich_icon_image(entry: &FileEntry, pixel_size: i32) -> Image {
     let img = Image::new();
@@ -30,27 +300,18 @@ pub fn make_rich_icon_image(entry: &FileEntry, pixel_size: i32) -> Image {
 
 pub fn apply_rich_icon_to_image(img: &Image, entry: &FileEntry, pixel_size: i32) {
     img.set_pixel_size(pixel_size);
+    let key = classify_rich_icon(entry);
+    if let Some(tex) = load_rich_icon_texture(key) {
+        img.set_paintable(Some(&tex));
+        return;
+    }
     if entry.is_broken_symlink {
         img.set_icon_name(Some("dialog-warning"));
-        return;
+    } else if entry.is_dir {
+        img.set_icon_name(Some("folder"));
+    } else {
+        img.set_icon_name(Some("text-x-generic"));
     }
-    if entry.is_dir {
-        let folder_icon = match entry.name.as_str() {
-            "Desktop" => "user-desktop",
-            "Documents" => "folder-documents",
-            "Downloads" => "folder-download",
-            "Music" => "folder-music",
-            "Pictures" => "folder-pictures",
-            "Videos" => "folder-videos",
-            "Public" => "folder-publicshare",
-            "Templates" => "folder-templates",
-            _ => "folder",
-        };
-        img.set_icon_name(Some(folder_icon));
-        return;
-    }
-    let gicon = gio::content_type_get_icon(&entry.mime_type);
-    img.set_from_gicon(&gicon);
 }
 
 #[derive(Clone)]

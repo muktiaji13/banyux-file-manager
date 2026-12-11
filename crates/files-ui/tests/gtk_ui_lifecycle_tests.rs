@@ -357,6 +357,11 @@ fn run_real_widget_clicks_after_activate_drop(core: &FileManagerCore, workspace:
             transfers_btn.emit_clicked();
             transfers_btn.emit_clicked();
 
+            let view_btn = find_button_by_tooltip(&gtk_win, "View Mode, Sort By & Hidden Files")
+                .expect("find top-left View button");
+            view_btn.emit_clicked();
+            view_btn.emit_clicked();
+
             // 9. Clicking "+" Zoom In button in Status Bar must update icon_size_px in config!
             let before_px = core_inner.config().icon_size_px;
             let zoom_in_btn = find_button_by_tooltip(&gtk_win, "Increase Icon Size")

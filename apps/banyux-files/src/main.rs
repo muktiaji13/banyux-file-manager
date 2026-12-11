@@ -22,7 +22,7 @@ const APP_ID: &str = "org.banyux.FileManager";
 const APP_NAME: &str = "BANYUX File Manager";
 const BIN_NAME: &str = "banyux-files";
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 struct CliOptions {
     show_help: bool,
     show_version: bool,
@@ -33,6 +33,22 @@ struct CliOptions {
     maximize: bool,
     quit_after_ms: Option<u64>,
     locations: Vec<String>,
+}
+
+impl Default for CliOptions {
+    fn default() -> Self {
+        Self {
+            show_help: false,
+            show_version: false,
+            run_doctor: false,
+            status_json: false,
+            demo_split: false,
+            demo_icons: false,
+            maximize: true,
+            quit_after_ms: None,
+            locations: Vec::new(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -79,6 +95,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             "--demo-split" => opts.demo_split = true,
             "--demo-icons" => opts.demo_icons = true,
             "--maximize" => opts.maximize = true,
+            "--no-maximize" => opts.maximize = false,
             "--quit-after-ms" => {
                 let raw = args
                     .next()
@@ -329,6 +346,11 @@ fn main() -> ExitCode {
     } else {
         ApplicationFlags::empty()
     };
+
+    // Prefer the fast Cairo GSK renderer when unset so low-end Intel GPUs avoid Vulkan/NGL probe overhead
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
 
     let app = Application::builder()
         .application_id(APP_ID)
