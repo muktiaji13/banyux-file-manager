@@ -10,9 +10,10 @@
 // - Dual-Pane Split View (`F3`) and Right Information/Preview + `xattr` Metadata Panel.
 
 use crate::dialogs::{
-    show_bulk_rename_dialog, show_confirm_permanent_delete_dialog, show_create_archive_dialog,
-    show_extract_to_dialog, show_message_dialog, show_open_with_dialog, show_properties_dialog,
-    show_settings_window, show_text_prompt_dialog,
+    show_bulk_rename_dialog, show_confirm_move_to_trash_dialog,
+    show_confirm_permanent_delete_dialog, show_create_archive_dialog, show_extract_to_dialog,
+    show_message_dialog, show_open_with_dialog, show_properties_dialog, show_settings_window,
+    show_text_prompt_dialog,
 };
 use crate::pane_view::{FilePaneView, PaneCallbacks, PaneContextAction};
 use crate::panels::{build_transfer_queue_popover, clear_box, InfoPreviewPanel};
@@ -1403,11 +1404,7 @@ impl BanyuxFilesWindow {
         let cur_mode = self.inner.view_mode.get();
         for (mode, icon, label) in [
             (ViewMode::Icons, "view-grid-symbolic", "Icons (Ctrl+1)"),
-            (
-                ViewMode::Compact,
-                "view-list-symbolic",
-                "Compact (Ctrl+2)",
-            ),
+            (ViewMode::Compact, "view-list-symbolic", "Compact (Ctrl+2)"),
             (
                 ViewMode::Details,
                 "view-columns-symbolic",
@@ -2713,9 +2710,7 @@ impl BanyuxFilesWindow {
         match loc {
             VirtualLocation::Filesystem(dir_path) => {
                 self.install_directory_monitor(dir_path, is_primary);
-                let dir_mtime = std::fs::metadata(dir_path)
-                    .and_then(|m| m.modified())
-                    .ok();
+                let dir_mtime = std::fs::metadata(dir_path).and_then(|m| m.modified()).ok();
                 let cached_snap = if let Some(mtime) = dir_mtime {
                     self.inner.dir_cache.borrow().get(dir_path).and_then(|c| {
                         if c.dir_mtime == Some(mtime)
@@ -3591,9 +3586,9 @@ impl BanyuxFilesWindow {
             return;
         }
         if self.inner.core.config().confirm_trash {
-            let summary = format!("move {} item(s) to Trash", paths.len());
+            let summary = format!("{} item(s) to Trash", paths.len());
             let w = self.downgrade();
-            show_confirm_permanent_delete_dialog(&self.inner.window, &summary, move || {
+            show_confirm_move_to_trash_dialog(&self.inner.window, &summary, move || {
                 if let Some(win) = Self::from_weak(&w) {
                     win.enqueue_transfer(TransferOpKind::Trash, paths.clone(), None, false);
                 }

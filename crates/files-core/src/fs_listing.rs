@@ -335,9 +335,13 @@ pub fn classify_mime_and_category(
         "rpm" => Some("application/x-rpm"),
         "iso" => Some("application/x-cd-image"),
         "appimage" => Some("application/x-executable"),
-        "doc" | "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "doc" | "docx" => {
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        }
         "xls" | "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        "ppt" | "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "ppt" | "pptx" => {
+            Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        }
         "bin" => Some("application/octet-stream"),
         _ => None,
     };

@@ -567,30 +567,82 @@ fn extract_bsdtar_validated(archive_path: &Path, destination_dir: &Path) -> File
     Ok(count)
 }
 
-fn extract_7z_validated(archive_path: &Path, destination_dir: &Path) -> FilesResult<usize> {
-    let manifest = preview_external_7z(archive_path)?;
-    for entry in &manifest.entries {
-        let trimmed = entry.path.trim_end_matches('/');
-        if !trimmed.is_empty() {
-            let _ = validate_safe_archive_relpath(trimmed)?;
+fn validate_all_external_7z_entries(path: &Path) -> FilesResult<usize> {
+    const MAX_7Z_ENTRIES: usize = 100_000;
+    let bin = find_executable_in_path("7z")
+        .or_else(|| find_executable_in_path("7zz"))
+        .ok_or_else(|| FilesError::Unsupported("7z utility is not installed".into()))?;
+    let out = Command::new(bin)
+        .arg("l")
+        .arg("-slt")
+        .arg("--")
+        .arg(path)
+        .output()?;
+    if !out.status.success() {
+        return Err(FilesError::Archive(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut total_entries = 0usize;
+    let mut in_items = false;
+    for line in stdout.lines() {
+        if line.starts_with("----------") {
+            in_items = true;
+            continue;
+        }
+        if !in_items {
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("Path = ") {
+            total_entries += 1;
+            if total_entries > MAX_7Z_ENTRIES {
+                return Err(FilesError::Archive(format!(
+                    "7z archive exceeds safety limit of {MAX_7Z_ENTRIES} entries"
+                )));
+            }
+            let trimmed = p.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                let _ = validate_safe_archive_relpath(trimmed)?;
+            }
+        } else if let Some(sym) = line.strip_prefix("Symbolic Link = ") {
+            if !sym.trim().is_empty() {
+                return Err(FilesError::UnsafePath(format!(
+                    "Symbolic link entry '{}' in 7z archive rejected by policy",
+                    sym.trim()
+                )));
+            }
+        } else if let Some(attrs) = line.strip_prefix("Attributes = ") {
+            if attrs.contains('L') {
+                return Err(FilesError::UnsafePath(
+                    "Symbolic link attribute in 7z archive rejected by policy".into(),
+                ));
+            }
         }
     }
+    Ok(total_entries)
+}
+
+fn extract_7z_validated(archive_path: &Path, destination_dir: &Path) -> FilesResult<usize> {
+    let total_entries = validate_all_external_7z_entries(archive_path)?;
     let bin = find_executable_in_path("7z")
+        .or_else(|| find_executable_in_path("7zz"))
         .ok_or_else(|| FilesError::Unsupported("7z not found".into()))?;
     let out_arg = format!("-o{}", destination_dir.display());
     let ext = Command::new(bin)
         .arg("x")
         .arg("-y")
         .arg("-snl-")
-        .arg(archive_path)
         .arg(out_arg)
+        .arg("--")
+        .arg(archive_path)
         .output()?;
     if !ext.status.success() {
         return Err(FilesError::Archive(
             String::from_utf8_lossy(&ext.stderr).trim().to_string(),
         ));
     }
-    Ok(manifest.total_entries)
+    Ok(total_entries)
 }
 
 pub fn create_archive(
@@ -740,13 +792,14 @@ fn create_7z_external(sources: &[PathBuf], output_archive: &Path) -> FilesResult
     });
 
     let mut cmd = Command::new(bin);
-    cmd.args(["a", "-bd", "-y"]).arg(output_archive);
+    cmd.args(["a", "-bd", "-y", "--"]).arg(output_archive);
     if same_parent {
         if let Some(fp) = first_parent {
             cmd.current_dir(fp);
             for src in sources {
                 if let Some(name) = src.file_name() {
-                    cmd.arg(name);
+                    // Prefix relative names with `./` so `@foo` is never treated as a 7z listfile.
+                    cmd.arg(format!("./{}", name.to_string_lossy()));
                 }
             }
         }

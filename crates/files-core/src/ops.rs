@@ -196,7 +196,14 @@ pub fn bulk_rename_items(
     mode: &BulkRenameMode,
 ) -> FilesResult<Vec<(PathBuf, PathBuf)>> {
     let plan = preview_bulk_rename(sources, mode)?;
+    let mut seen_destinations = std::collections::HashSet::with_capacity(plan.len());
     for (src, dst) in &plan {
+        if !seen_destinations.insert(dst.clone()) {
+            return Err(FilesError::AlreadyExists(format!(
+                "Duplicate bulk rename destination '{}'",
+                dst.display()
+            )));
+        }
         if src != dst && fs::symlink_metadata(dst).is_ok() {
             return Err(FilesError::AlreadyExists(format!(
                 "Bulk rename collision at '{}'",

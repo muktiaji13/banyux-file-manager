@@ -741,6 +741,7 @@ pub fn resolve_terminal_executable(configured: Option<&str>) -> Option<PathBuf> 
     }
 
     const FALLBACKS: &[&str] = &[
+        "banyux-terminal",
         "ptyxis",
         "kitty",
         "alacritty",

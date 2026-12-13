@@ -179,6 +179,56 @@ pub fn show_confirm_permanent_delete_dialog<F>(
     win.present();
 }
 
+pub fn show_confirm_move_to_trash_dialog<F>(
+    parent: &impl IsA<Window>,
+    summary: &str,
+    on_confirmed: F,
+) where
+    F: Fn() + 'static,
+{
+    let win = Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("Move to Trash")
+        .default_width(420)
+        .build();
+    win.add_css_class("bx-files-window");
+
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
+
+    let msg = Label::new(Some(&format!(
+        "Move {summary}?\n\nYou can restore moved items later from the Trash."
+    )));
+    msg.set_xalign(0.0);
+    msg.set_wrap(true);
+    vbox.append(&msg);
+
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.set_halign(gtk4::Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let w_c = win.clone();
+    cancel_btn.connect_clicked(move |_| w_c.close());
+
+    let trash_btn = Button::with_label("Move to Trash");
+    trash_btn.add_css_class("bx-primary-btn");
+    let w_d = win.clone();
+    trash_btn.connect_clicked(move |_| {
+        on_confirmed();
+        w_d.close();
+    });
+
+    row.append(&cancel_btn);
+    row.append(&trash_btn);
+    vbox.append(&row);
+
+    win.set_child(Some(&vbox));
+    win.present();
+}
+
 pub fn show_bulk_rename_dialog(
     parent: &impl IsA<Window>,
     sources: Vec<PathBuf>,

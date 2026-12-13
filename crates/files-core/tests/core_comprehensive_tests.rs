@@ -663,3 +663,72 @@ startxref\n\
         "expected real mounted block partition with statvfs capacity"
     );
 }
+
+#[test]
+fn security_and_regression_checks() {
+    let (_tmp, core) = make_test_core();
+    let work = core.paths.home_dir.join("security_work");
+    fs::create_dir_all(&work).expect("mkdir security_work");
+
+    // 1. Bulk rename rejects colliding destination names before touching disk
+    let f1 = work.join("alpha_1.txt");
+    let f2 = work.join("alpha_2.txt");
+    fs::write(&f1, b"a").expect("write f1");
+    fs::write(&f2, b"b").expect("write f2");
+    let dup_res = files_core::ops::bulk_rename_items(
+        &[f1.clone(), f2.clone()],
+        &files_core::ops::BulkRenameMode::FindReplace {
+            find: "alpha_1".into(),
+            replace_with: "alpha_2".into(),
+        },
+    );
+    assert!(
+        dup_res.is_err(),
+        "bulk_rename_items must reject colliding destination names"
+    );
+    assert!(f1.exists() && f2.exists());
+
+    // 2. Trash rejects traversal/dot IDs and preserves .trashinfo on Skip collision
+    assert!(files_core::trash::restore_from_trash(
+        &core.paths.trash_dir,
+        ".",
+        files_core::ops::CollisionPolicy::Fail,
+    )
+    .is_err());
+    assert!(files_core::trash::restore_from_trash(
+        &core.paths.trash_dir,
+        "../escape",
+        files_core::ops::CollisionPolicy::Fail,
+    )
+    .is_err());
+
+    let orig = work.join("note.txt");
+    fs::write(&orig, b"trashed").expect("write orig");
+    let trash_id = files_core::trash::move_to_trash(&core.paths.trash_dir, &orig).expect("trash");
+    fs::write(&orig, b"blocker").expect("write blocker");
+
+    let skipped_path = files_core::trash::restore_from_trash(
+        &core.paths.trash_dir,
+        &trash_id,
+        files_core::ops::CollisionPolicy::Skip,
+    )
+    .expect("skip collision should not error");
+    assert_eq!(
+        skipped_path,
+        core.paths.trash_dir.join("files").join(&trash_id)
+    );
+    assert!(
+        core.paths
+            .trash_dir
+            .join("info")
+            .join(format!("{trash_id}.trashinfo"))
+            .exists(),
+        ".trashinfo must be preserved when restore is skipped"
+    );
+    assert!(core.paths.trash_dir.join("files").join(&trash_id).exists());
+
+    // 3. Archive traversal paths are rejected
+    assert!(files_core::archive::validate_safe_archive_relpath("../evil").is_err());
+    assert!(files_core::archive::validate_safe_archive_relpath("/etc/passwd").is_err());
+    assert!(files_core::archive::validate_safe_archive_relpath("ok/../../bad").is_err());
+}

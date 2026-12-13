@@ -5,7 +5,9 @@ use crate::config::{ensure_dir_no_symlink, read_text_no_follow, write_atomic_no_
 use crate::db::now_unix_secs;
 use crate::error::{FilesError, FilesResult};
 use crate::fs_listing::{inspect_path, FileEntry};
-use crate::ops::{delete_permanent_no_follow_symlinks, move_path_safe, CollisionPolicy};
+use crate::ops::{
+    delete_permanent_no_follow_symlinks, move_path_safe, validate_single_filename, CollisionPolicy,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -184,16 +186,11 @@ pub fn restore_from_trash(
     trash_id: &str,
     collision: CollisionPolicy,
 ) -> FilesResult<PathBuf> {
-    if trash_id.is_empty() || trash_id.contains('/') || trash_id.contains('\0') || trash_id == ".."
-    {
-        return Err(FilesError::UnsafePath(format!(
-            "Invalid trash item identifier '{trash_id}'"
-        )));
-    }
+    let clean_id = validate_single_filename(trash_id)?;
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
-    let trashed_path = files_dir.join(trash_id);
-    let info_path = info_dir.join(format!("{trash_id}.trashinfo"));
+    let trashed_path = files_dir.join(clean_id);
+    let info_path = info_dir.join(format!("{clean_id}.trashinfo"));
 
     let info_raw = read_text_no_follow(&info_path, 16 * 1024)?;
     let orig_path = parse_trashinfo_original_path(&info_raw).ok_or_else(|| {
@@ -209,7 +206,9 @@ pub fn restore_from_trash(
 
     let cancel = AtomicBool::new(false);
     let restored_dest = move_path_safe(&trashed_path, &orig_path, collision, &cancel, &mut |_| {})?;
-    let _ = fs::remove_file(&info_path);
+    if restored_dest != trashed_path {
+        let _ = fs::remove_file(&info_path);
+    }
     Ok(restored_dest)
 }
 
@@ -223,16 +222,11 @@ pub fn delete_trash_item_permanently(
             "Permanent trash deletion requires explicit confirmation".into(),
         ));
     }
-    if trash_id.is_empty() || trash_id.contains('/') || trash_id.contains('\0') || trash_id == ".."
-    {
-        return Err(FilesError::UnsafePath(format!(
-            "Invalid trash identifier '{trash_id}'"
-        )));
-    }
-    let trashed_path = trash_root.join("files").join(trash_id);
+    let clean_id = validate_single_filename(trash_id)?;
+    let trashed_path = trash_root.join("files").join(clean_id);
     let info_path = trash_root
         .join("info")
-        .join(format!("{trash_id}.trashinfo"));
+        .join(format!("{clean_id}.trashinfo"));
     let cancel = AtomicBool::new(false);
     if fs::symlink_metadata(&trashed_path).is_ok() {
         delete_permanent_no_follow_symlinks(&trashed_path, true, &cancel)?;

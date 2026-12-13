@@ -287,29 +287,49 @@ fn extract_video_frame_to_png(
     let scale_arg = format!("scale={clamped_px}:-2");
 
     for seek_pos in ["00:00:01", "00:00:00"] {
-        let status = Command::new(&ffmpeg)
-            .args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-ss",
-                seek_pos,
-                "-i",
-            ])
-            .arg(source_path)
-            .args(["-frames:v", "1", "-vf", &scale_arg])
-            .arg(&tmp_png)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            seek_pos,
+            "-i",
+        ])
+        .arg(source_path)
+        .args(["-frames:v", "1", "-vf", &scale_arg])
+        .arg(&tmp_png)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
-        if matches!(status, Ok(st) if st.success()) && tmp_png.is_file() {
-            let bytes = fs::read(&tmp_png);
-            let _ = fs::remove_file(&tmp_png);
-            return bytes.map_err(FilesError::from);
+        if let Ok(mut child) = cmd.spawn() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut ok = false;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        ok = st.success();
+                        break;
+                    }
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+            if ok && tmp_png.is_file() {
+                let bytes = fs::read(&tmp_png);
+                let _ = fs::remove_file(&tmp_png);
+                return bytes.map_err(FilesError::from);
+            }
         }
     }
 

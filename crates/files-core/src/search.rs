@@ -336,7 +336,7 @@ fn try_external_locate(root: &Path, needle: &str, limit: usize) -> Option<Vec<Pa
     }
     let bin = find_external_locate()?;
     let out = Command::new(bin)
-        .args(["-i", "-l", &limit.clamp(10, 20_000).to_string()])
+        .args(["-i", "-l", &limit.clamp(10, 20_000).to_string(), "--"])
         .arg(needle.trim())
         .stdin(Stdio::null())
         .stderr(Stdio::null())

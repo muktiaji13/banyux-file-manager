@@ -311,22 +311,46 @@ fn find_ffprobe() -> Option<PathBuf> {
 
 type MediaProbeTuple = (String, Option<u64>, Option<(u32, u32)>);
 
+fn run_command_timeout(
+    mut cmd: Command,
+    max_wait: std::time::Duration,
+) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+}
+
 fn probe_media_with_ffprobe(path: &Path) -> Option<MediaProbeTuple> {
     let bin = find_ffprobe()?;
-    let out = Command::new(bin)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-show_entries",
+        "format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    let out = run_command_timeout(cmd, std::time::Duration::from_secs(5))?;
     if !out.status.success() {
         return None;
     }
