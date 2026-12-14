@@ -1,4 +1,4 @@
-# BANYUX File Manager - Release Verification Checklist
+# BANYUX File Manager: Release Verification Checklist
 
 - [x] **Identity & Metadata**: Application name `BANYUX File Manager`, executable `banyux-files`, desktop ID `org.banyux.FileManager`, license `GPL-3.0-or-later`.
 - [x] **Non-Root Enforcement**: Startup guard rejects `geteuid() == 0` with non-zero exit status.

@@ -1,8 +1,8 @@
 # BANYUX File Manager (`banyux-files`)
 
-**BANYUX File Manager** (`org.banyux.FileManager`) is a native Linux desktop file manager written in **Rust** and **GTK4**, inspired by the workflow productivity of KDE Dolphin with an original **BANYUX Executive Cobalt & Graphite Slate** visual identity.
+**BANYUX File Manager** (`org.banyux.FileManager`) is a native Linux desktop file manager written in **Rust** and **GTK4**, inspired by KDE Dolphin's dual-pane workflow and styled with the **BANYUX Executive Cobalt & Graphite Slate** theme.
 
-Designed for **BANYUX OS**, **Ubuntu 24.04+**, **Arch Linux**, and compatible Linux distributions, it delivers responsive dual-pane file management, virtualized directory views, safe background transfers, Freedesktop Trash integration, asynchronous search, and hardened archive operations while staying lightweight on low-end hardware (including Intel Celeron N4020 / 8 GB RAM laptops).
+Built for **BANYUX OS**, **Ubuntu 24.04+**, **Arch Linux**, and compatible Linux distributions, it provides responsive dual-pane file management, virtualized directory views, safe background transfers, Freedesktop Trash integration, asynchronous search, and hardened archive operations while staying lightweight on low-end hardware (including Intel Celeron N4020 / 8 GB RAM laptops).
 
 ---
 

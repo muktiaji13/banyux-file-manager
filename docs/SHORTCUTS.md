@@ -1,4 +1,4 @@
-# BANYUX File Manager - Keyboard Shortcuts
+# BANYUX File Manager: Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |

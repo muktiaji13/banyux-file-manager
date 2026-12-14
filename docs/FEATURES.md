@@ -1,6 +1,6 @@
-# BANYUX File Manager - Feature Reference
+# BANYUX File Manager: Feature Reference
 
-## 1. Ergonomic Workspace & Full-Color Virtualized Views
+## 1. Dual-Pane Workspace & Virtualized Views
 - **Three Virtualized View Modes** (1-click segmented switcher `[Icons | Compact | Details]`):
   - **Icon Grid (`Ctrl+1`, Default)**: Spacious `126 px` cards with full-color Freedesktop themed icons (`64 px` default, adjustable `32 px..128 px`), lazy PNG thumbnails for **Images**, **PDF Page 1 (`pdftoppm`)**, and **Video Frames (`ffmpeg`)**, plus Dolphin-style type and live folder item-count subtitles (`3 items` / `8.0 KiB`).
   - **Compact List (`Ctrl+2`)**: Multi-column horizontal `gtk4::GridView` optimized for dense directory scanning.

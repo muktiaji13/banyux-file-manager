@@ -1,4 +1,4 @@
-# BANYUX File Manager - Security Architecture & Filesystem Safety
+# BANYUX File Manager: Security Architecture & Filesystem Safety
 
 BANYUX File Manager handles untrusted filenames, symbolic links, removable media, and externally downloaded archives. Every operation in `files-core` and `files-ui` enforces defense-in-depth filesystem safety.
 

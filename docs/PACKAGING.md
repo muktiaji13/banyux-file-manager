@@ -1,4 +1,4 @@
-# BANYUX File Manager - Packaging, Installation & Uninstallation Guide
+# BANYUX File Manager: Packaging, Installation & Uninstallation Guide
 
 ## 1. Runtime & Build Dependencies
 

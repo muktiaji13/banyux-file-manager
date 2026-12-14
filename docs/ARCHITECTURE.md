@@ -1,4 +1,4 @@
-# BANYUX File Manager - System Architecture
+# BANYUX File Manager: System Architecture
 
 ## 1. Architectural Overview
 

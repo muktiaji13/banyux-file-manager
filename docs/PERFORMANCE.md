@@ -1,4 +1,4 @@
-# BANYUX File Manager - Measured Performance & Resource Report
+# BANYUX File Manager: Measured Performance & Resource Report
 
 All benchmarks below were executed directly on the development and low-end target machine using the optimized `--release` build (`rustc 1.99.1`, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`) via `crates/files-ui/examples/real_benchmark.rs` and `target/release/banyux-files`. No numbers are estimated or extrapolated.
 
@@ -40,7 +40,7 @@ All benchmarks below were executed directly on the development and low-end targe
 2. **Zero Idle Background Daemons or Polling**:
    - External filesystem updates use event-driven `gio::FileMonitor` (`inotify`) attached **only** to the currently visible directory (with a 280 ms debounce) and dropped immediately on navigation.
    - Removable drive updates connect directly to `gio::VolumeMonitor` signals (`mount-added`, `mount-removed`, `volume-added`, `volume-removed`).
-   - Progress/drain timers for transfers, thumbnails, and async search self-terminate (`glib::ControlFlow::Break`) the instant active work reaches zero.
+   - Progress/drain timers for transfers, thumbnails, and async search self-terminate (`glib::ControlFlow::Break`) as soon as active work reaches zero.
 3. **Bounded Lazy Caches**:
    - Image thumbnails decode lazily on cell bind with at most 2 concurrent worker threads, skip files larger than `max_thumbnail_source_mib` (default `20 MiB`), and evict oldest PNGs via SQLite LRU accounting whenever total cache bytes exceed `thumbnail_cache_limit_mib` (default `128 MiB`).
    - Selection metadata and inline previews in `InfoPreviewPanel` deduplicate by `(PathBuf, show_preview_panel)`, cap text reads to `max_preview_text_kib` (default `64 KiB`), and refuse special device/FIFO files before `open()`.

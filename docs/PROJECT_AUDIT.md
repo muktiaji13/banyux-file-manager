@@ -1,4 +1,4 @@
-# BANYUX File Manager - Initial Repository & Environment Audit
+# BANYUX File Manager: Initial Repository & Environment Audit
 
 **Application Name:** BANYUX File Manager  
 **Executable:** `banyux-files`  
@@ -16,11 +16,11 @@
 2. **Ecosystem Conventions to Preserve:**
    - **License:** `GPL-3.0-or-later`.
    - **Visual Design Language:** Three-layer **BANYUX Executive Cobalt & Graphite Slate** token system (`#2563EB` / `#3B82F6` / `#60A5FA` accents on `#131720` / `#171C26` / `#1B212E` / `#202736` dark slate surfaces, with full light-theme support `#F8FAFC` / `#FFFFFF` / `#1D4ED8`).
-   - **Desktop Health & Diagnostics CLI:** Standard `--version`, `--help`, `--doctor`, and `--status-json` flags for seamless integration with BANYUX Control Center and BANYUX App Hub.
+   - **Desktop Health & Diagnostics CLI:** Standard `--version`, `--help`, `--doctor`, and `--status-json` flags for integration with BANYUX Control Center and BANYUX App Hub.
    - **Typography & Punctuation Hygiene:** Zero em-dash characters anywhere in source code, UI strings, comments, or documentation.
 3. **Reference Workflow Audit (`dolphin-master.zip`):**
    - Inspected KDE Dolphin's upstream module layout (`DolphinMainWindow`, `DolphinTabPage` hosting primary + optional secondary `DolphinViewContainer` for `F3` split view, `KFileItemModel` virtualized item views, `FilterBar` / `Search::Bar`, `PlacesPanel`, `InformationPanel`, and `DolphinStatusBar` with free-space gauge).
-   - BANYUX File Manager adopts Dolphin's high-efficiency dual-pane, multi-tab, hybrid breadcrumb/path-entry, and panel-toggle workflow while implementing a 100% original Rust + GTK4 architecture and BANYUX Executive Blue visual identity.
+   - BANYUX File Manager adopts Dolphin's dual-pane, multi-tab, hybrid breadcrumb/path-entry, and panel-toggle workflow using a native Rust + GTK4 architecture and the BANYUX Executive Blue visual identity.
 
 ---
 
