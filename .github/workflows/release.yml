@@ -17,13 +17,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install GTK4 build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgtk-4-dev dpkg-dev
+          sudo apt-get update || sudo apt-get update --allow-releaseinfo-change || true
+          sudo apt-get install -y --no-install-recommends --fix-missing build-essential pkg-config libgtk-4-dev dpkg-dev
       - name: Build release binary & packages
         run: |
           VER="${GITHUB_REF_NAME#v}"
           if [[ -z "${VER}" || "${VER}" == "${GITHUB_REF_NAME}" ]]; then
-            VER="0.1.1"
+            VER="0.1.2"
           fi
           cargo build --release
           chmod +x scripts/*.sh

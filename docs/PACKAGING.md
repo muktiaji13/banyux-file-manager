@@ -74,10 +74,10 @@ Run:
 ./scripts/build-deb.sh
 ```
 
-On hosts with `dpkg-deb` installed, this produces `target/banyux-files_0.1.1_amd64.deb`, installable via:
+On hosts with `dpkg-deb` installed, this produces `target/banyux-files_0.1.2_amd64.deb`, installable via:
 
 ```bash
-sudo apt install ./target/banyux-files_0.1.1_amd64.deb
+sudo apt install ./target/banyux-files_0.1.2_amd64.deb
 ```
 
 ### Arch Linux (`PKGBUILD`)

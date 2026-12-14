@@ -245,6 +245,7 @@ impl FilePaneView {
         let icons_scroll = ScrolledWindow::new();
         icons_scroll.set_hexpand(true);
         icons_scroll.set_vexpand(true);
+        icons_scroll.set_propagate_natural_width(false);
         icons_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
         icons_scroll.set_child(Some(&icons_view));
 
@@ -262,6 +263,8 @@ impl FilePaneView {
         compact_scroll.set_child(Some(&compact_view));
 
         let view_stack = Stack::new();
+        view_stack.set_hhomogeneous(false);
+        view_stack.set_vhomogeneous(false);
         view_stack.set_hexpand(true);
         view_stack.set_vexpand(true);
         view_stack.add_named(&icons_scroll, Some("icons"));

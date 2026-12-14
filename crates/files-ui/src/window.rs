@@ -199,13 +199,22 @@ impl BanyuxFilesWindow {
             WorkspaceTabs::new(default_start)
         };
 
+        let (def_w, def_h) = gdk::Display::default()
+            .and_then(|d| d.monitors().item(0))
+            .and_downcast::<gdk::Monitor>()
+            .map(|m| {
+                let g = m.geometry();
+                (g.width().clamp(760, 1280), g.height().clamp(480, 750))
+            })
+            .unwrap_or((1280, 750));
+
         let window = ApplicationWindow::builder()
             .application(app)
             .title("BANYUX File Manager")
-            .default_width(1280)
-            .default_height(750)
+            .default_width(def_w)
+            .default_height(def_h)
             .build();
-        window.set_size_request(920, 560);
+        window.set_size_request(720, 460);
         window.add_css_class("bx-files-window");
 
         // Tier 1: Slim Executive HeaderBar
@@ -296,6 +305,8 @@ impl BanyuxFilesWindow {
         loc_capsule.set_hexpand(true);
 
         let location_stack = Stack::new();
+        location_stack.set_hhomogeneous(false);
+        location_stack.set_vhomogeneous(false);
         location_stack.set_hexpand(true);
 
         let crumbs_scroll = ScrolledWindow::new();
@@ -506,8 +517,13 @@ impl BanyuxFilesWindow {
         s_row2.append(&search_date_dd);
         s_row2.append(&search_index_cb);
 
+        let s_row2_scroll = ScrolledWindow::new();
+        s_row2_scroll.set_policy(PolicyType::Automatic, PolicyType::Never);
+        s_row2_scroll.set_propagate_natural_width(false);
+        s_row2_scroll.set_child(Some(&s_row2));
+
         search_bar.append(&s_row1);
-        search_bar.append(&s_row2);
+        search_bar.append(&s_row2_scroll);
         center_vbox.append(&search_bar);
 
         // Dual-Pane File Canvas
@@ -515,6 +531,8 @@ impl BanyuxFilesWindow {
         split_paned.set_hexpand(true);
         split_paned.set_hexpand_set(true);
         split_paned.set_vexpand(true);
+        split_paned.set_shrink_start_child(true);
+        split_paned.set_shrink_end_child(true);
         split_paned.set_wide_handle(true);
         center_vbox.append(&split_paned);
 

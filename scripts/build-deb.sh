@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VERSION="${PKG_VERSION:-0.1.1}"
+VERSION="${PKG_VERSION:-0.1.2}"
 ARCH_DEB="$(uname -m)"
 case "${ARCH_DEB}" in
   x86_64) ARCH_DEB="amd64" ;;
