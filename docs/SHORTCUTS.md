@@ -23,6 +23,8 @@
 | `F11` | Toggle Information & Preview Right Panel |
 | `Ctrl+H` | Toggle Hidden Dotfiles |
 | `Ctrl+F` | Toggle Asynchronous Search Bar |
+| `Ctrl+I` or `/` | Open Instant Live Quick Filter for current folder (`Escape` clears) |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / Decrease / Reset Icon Size (`Ctrl+Scroll` also supported) |
 | `F4` | Open active directory in Terminal |
 | `Ctrl+Shift+N` | Create New Folder |
 | `F2` | Rename selected item (or open Bulk Rename when 2+ items are selected) |

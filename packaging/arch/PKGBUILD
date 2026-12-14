@@ -1,6 +1,6 @@
 # Maintainer: Mukutist <mukti@banyux.org>
 pkgname=banyux-files
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc="Native Rust + GTK4 desktop file manager for BANYUX OS and Linux"
 arch=('x86_64' 'aarch64')

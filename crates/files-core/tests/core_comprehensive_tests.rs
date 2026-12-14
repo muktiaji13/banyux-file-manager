@@ -732,3 +732,62 @@ fn security_and_regression_checks() {
     assert!(files_core::archive::validate_safe_archive_relpath("/etc/passwd").is_err());
     assert!(files_core::archive::validate_safe_archive_relpath("ok/../../bad").is_err());
 }
+
+#[test]
+fn test_checksum_digests_sidecar_templates_and_executable_toggle() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+
+    // RFC 1321 MD5 + SHA-256 test vectors
+    let mut empty_md5 = files_core::checksum::Md5Hasher::new();
+    empty_md5.update(b"");
+    assert_eq!(
+        empty_md5.finalize_hex(),
+        "d41d8cd98f00b204e9800998ecf8427e"
+    );
+
+    let fox_path = root.join("fox.txt");
+    fs::write(&fox_path, b"The quick brown fox jumps over the lazy dog").expect("write fox");
+    let cancel = AtomicBool::new(false);
+    let digests = files_core::checksum::compute_file_digests(&fox_path, &cancel, |_, _| {})
+        .expect("compute digests");
+    assert_eq!(digests.md5, "9e107d9d372bb6826bd81d3542a419d6");
+    assert_eq!(
+        digests.sha256,
+        "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+    );
+
+    // Sidecar .sha256 detection
+    fs::write(
+        root.join("SHA256SUMS"),
+        format!("{}  fox.txt\n", digests.sha256),
+    )
+    .expect("write SHA256SUMS");
+    let detected =
+        files_core::checksum::detect_expected_checksum_from_sidecar(&fox_path).expect("sidecar");
+    assert_eq!(detected.0, "SHA-256");
+    assert_eq!(detected.1, digests.sha256);
+
+    // File template creation + executable toggle
+    let sh_path = files_core::ops::create_file_from_template(
+        root,
+        "build_check",
+        files_core::ops::FileTemplateKind::ShellScript,
+    )
+    .expect("create shell script template");
+    assert_eq!(
+        sh_path.file_name().and_then(|n| n.to_str()),
+        Some("build_check.sh")
+    );
+    let sh_body = fs::read_to_string(&sh_path).expect("read script");
+    assert!(sh_body.starts_with("#!/usr/bin/env bash"));
+    assert_ne!(fs::metadata(&sh_path).unwrap().permissions().mode() & 0o111, 0);
+
+    let cleared = files_core::ops::toggle_executable_bit(&sh_path, false).expect("-x");
+    assert_eq!(cleared & 0o111, 0);
+    let restored = files_core::ops::toggle_executable_bit(&sh_path, true).expect("+x");
+    assert_ne!(restored & 0o100, 0);
+}

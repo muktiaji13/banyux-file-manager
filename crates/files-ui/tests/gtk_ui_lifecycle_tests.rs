@@ -184,6 +184,48 @@ fn run_programmatic_api_suite(core: &FileManagerCore, workspace: &Path, sub_docs
 
         win.navigate_to(VirtualLocation::Filesystem(workspace_clone.clone()));
         pump_events_for(30);
+        // Live Quick Filter must filter entries in-memory and restore on clear!
+        win.set_quick_filter("alpha");
+        pump_events_for(20);
+        assert_eq!(
+            win.active_entry_count(),
+            1,
+            "quick filter 'alpha' must narrow workspace to alpha.rs"
+        );
+        win.clear_quick_filter();
+        pump_events_for(20);
+        assert_eq!(
+            win.active_entry_count(),
+            4,
+            "clearing quick filter must restore all 4 entries"
+        );
+
+        // Drag ContentProvider must export genuine GdkFileList / text/uri-list without text/plain!
+        let drag_provider = files_ui::dnd_clipboard::build_drag_content_provider(&[
+            workspace_clone.join("notes.txt"),
+            workspace_clone.join("alpha.rs"),
+        ])
+        .expect("drag ContentProvider");
+        let formats = drag_provider.formats();
+        assert!(
+            formats.contains_type(gtk4::gdk::FileList::static_type())
+                || formats.contain_mime_type("text/uri-list"),
+            "drag payload must advertise GdkFileList or text/uri-list, got {:?}",
+            formats.mime_types()
+        );
+        assert!(
+            !formats.contain_mime_type("text/plain")
+                && !formats.contain_mime_type("text/plain;charset=utf-8"),
+            "drag payload must NOT advertise text/plain so browsers and external apps receive real files"
+        );
+        let raw_val = gtk4::gdk::prelude::ContentProviderExtManual::value(
+            &drag_provider,
+            gtk4::gdk::FileList::static_type(),
+        )
+        .expect("ContentProvider must yield a GdkFileList value");
+        let extracted = files_ui::dnd_clipboard::extract_paths_from_drop_value(&raw_val);
+        assert_eq!(extracted.len(), 2);
+
         win.open_search_with_query("quarterly_report");
         pump_events_for(260);
         assert_eq!(

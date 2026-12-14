@@ -10,10 +10,15 @@
 // - Dual-Pane Split View (`F3`) and Right Information/Preview + `xattr` Metadata Panel.
 
 use crate::dialogs::{
-    show_bulk_rename_dialog, show_confirm_move_to_trash_dialog,
+    show_bulk_rename_dialog, show_checksum_dialog, show_confirm_move_to_trash_dialog,
     show_confirm_permanent_delete_dialog, show_create_archive_dialog, show_extract_to_dialog,
     show_message_dialog, show_open_with_dialog, show_properties_dialog, show_settings_window,
     show_text_prompt_dialog,
+};
+use crate::dnd_clipboard::{
+    build_clipboard_files_provider, clipboard_has_pasteable_content, extract_paths_from_drop_value,
+    filter_valid_drop_sources, parse_gnome_copied_files, parse_uri_or_path_lines,
+    save_texture_to_png_file, supported_drop_types,
 };
 use crate::pane_view::{FilePaneView, PaneCallbacks, PaneContextAction};
 use crate::panels::{build_transfer_queue_popover, clear_box, InfoPreviewPanel};
@@ -22,8 +27,8 @@ use files_core::config::{FolderOpenBehavior, SortKey, SortOrder, ViewMode};
 use files_core::desktop::{
     connect_remote_gvfs_uri, discover_standard_places, eject_device_by_name_or_uuid,
     execute_custom_action, list_active_gvfs_mounts, list_mounted_and_removable_devices,
-    mount_unmounted_volume, open_directory_in_terminal, open_path_with_default_app,
-    parse_freedesktop_recently_used_xbel, unmount_device_by_path,
+    mount_unmounted_volume, open_directory_in_terminal, open_executable_in_terminal,
+    open_path_with_default_app, parse_freedesktop_recently_used_xbel, unmount_device_by_path,
 };
 use files_core::fs_listing::{
     format_bytes, inspect_path, query_disk_space, read_directory, sort_entries, DirectorySnapshot,
@@ -33,8 +38,8 @@ use files_core::navigation::{
     build_breadcrumbs, parse_location_input, ActivePane, VirtualLocation, WorkspaceTabs,
 };
 use files_core::ops::{
-    create_empty_file, create_folder, create_symbolic_link, duplicate_item, rename_item,
-    CollisionPolicy,
+    create_empty_file, create_file_from_template, create_folder, create_symbolic_link,
+    duplicate_item, rename_item, toggle_executable_bit, CollisionPolicy, FileTemplateKind,
 };
 use files_core::search::{
     rebuild_search_index_for_directory, reveal_parent_directory, spawn_search, SearchHandle,
@@ -852,6 +857,14 @@ impl BanyuxFilesWindow {
         self.start_async_search();
     }
 
+    pub fn set_quick_filter(&self, text: &str) {
+        self.with_active_pane(|p| p.set_quick_filter_text(text));
+    }
+
+    pub fn clear_quick_filter(&self) {
+        self.with_active_pane(|p| p.clear_quick_filter());
+    }
+
     fn downgrade(&self) -> Weak<WindowState> {
         Rc::downgrade(&self.inner)
     }
@@ -902,6 +915,7 @@ impl BanyuxFilesWindow {
         let w_net = self.downgrade();
         let w_drop = self.downgrade();
         let w_sort = self.downgrade();
+        let w_zoom = self.downgrade();
         let w_clip = self.downgrade();
 
         Rc::new(PaneCallbacks {
@@ -983,10 +997,16 @@ impl BanyuxFilesWindow {
                     }
                 }
             }),
+            on_zoom_delta: Rc::new(move |delta| {
+                if let Some(win) = Self::from_weak(&w_zoom) {
+                    win.adjust_icon_zoom(delta);
+                }
+            }),
             has_clipboard_items: Rc::new(move || {
-                Self::from_weak(&w_clip)
+                let has_local = Self::from_weak(&w_clip)
                     .map(|win| !win.inner.clipboard.borrow().paths.is_empty())
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                clipboard_has_pasteable_content(has_local)
             }),
         })
     }
@@ -1317,18 +1337,15 @@ impl BanyuxFilesWindow {
             });
         }
         {
-            let drop_bm = DropTarget::new(glib::Type::STRING, gdk::DragAction::COPY);
+            let drop_bm = DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
+            drop_bm.set_types(&supported_drop_types());
             let w = self.downgrade();
             drop_bm.connect_drop(move |_, val, _, _| {
-                let Ok(raw) = val.get::<String>() else {
-                    return false;
-                };
                 let Some(win) = Self::from_weak(&w) else {
                     return false;
                 };
                 let mut added = false;
-                for line in raw.strip_prefix("banyux-paths:\n").unwrap_or(&raw).lines() {
-                    let p = PathBuf::from(line.trim().trim_start_matches("file://"));
+                for p in extract_paths_from_drop_value(val) {
                     if p.is_dir() {
                         win.add_folder_bookmark(&p);
                         added = true;
@@ -1531,8 +1548,21 @@ impl BanyuxFilesWindow {
         {
             let w = self.downgrade();
             add_row(
+                "edit-find-symbolic",
+                "Quick Filter Current Folder (Ctrl+I)",
+                false,
+                Box::new(move || {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.with_active_pane(|p| p.open_quick_filter());
+                    }
+                }),
+            );
+        }
+        {
+            let w = self.downgrade();
+            add_row(
                 "zoom-in-symbolic",
-                "Increase Icon Size",
+                "Increase Icon Size (Ctrl++)",
                 false,
                 Box::new(move || {
                     if let Some(win) = Self::from_weak(&w) {
@@ -1820,6 +1850,22 @@ impl BanyuxFilesWindow {
                         win.toggle_search_bar();
                         return glib::Propagation::Stop;
                     }
+                    gdk::Key::i | gdk::Key::I => {
+                        win.with_active_pane(|p| p.toggle_quick_filter());
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add if !in_text_entry => {
+                        win.adjust_icon_zoom(8);
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::minus | gdk::Key::KP_Subtract if !in_text_entry => {
+                        win.adjust_icon_zoom(-8);
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::_0 | gdk::Key::KP_0 if !in_text_entry => {
+                        win.set_icon_zoom(64);
+                        return glib::Propagation::Stop;
+                    }
                     gdk::Key::n | gdk::Key::N => {
                         let extra = BanyuxFilesWindow::build(
                             &win.inner.app,
@@ -1970,6 +2016,10 @@ impl BanyuxFilesWindow {
                 return glib::Propagation::Proceed;
             }
 
+            if !ctrl && !alt && !shift && key == gdk::Key::slash {
+                win.with_active_pane(|p| p.open_quick_filter());
+                return glib::Propagation::Stop;
+            }
             if !ctrl && !alt && !shift && key == gdk::Key::Tab && win.is_split_active() {
                 win.switch_split_focus();
                 return glib::Propagation::Stop;
@@ -2400,13 +2450,116 @@ impl BanyuxFilesWindow {
         let rc = GestureClick::builder().button(3).build();
         let w_rc = self.downgrade();
         let btn_anchor = row_btn.clone();
+        let loc_rc = loc.clone();
         rc.connect_pressed(move |g, _, _, _| {
             g.set_state(gtk4::EventSequenceState::Claimed);
             if let Some(win) = Self::from_weak(&w_rc) {
-                win.open_place_context_popover(&btn_anchor, loc.clone(), bookmark_meta.clone());
+                win.open_place_context_popover(&btn_anchor, loc_rc.clone(), bookmark_meta.clone());
             }
         });
         row_btn.add_controller(rc);
+
+        match &loc {
+            VirtualLocation::Filesystem(dest_dir) if dest_dir.is_dir() => {
+                let dt = DropTarget::new(
+                    glib::Type::INVALID,
+                    gdk::DragAction::COPY | gdk::DragAction::MOVE,
+                );
+                dt.set_types(&supported_drop_types());
+                let w_btn_enter = row_btn.downgrade();
+                dt.connect_enter(move |t, _, _| {
+                    if let Some(b) = w_btn_enter.upgrade() {
+                        b.add_css_class("bx-drop-hover");
+                    }
+                    if t.current_drop()
+                        .is_some_and(|d| d.actions().contains(gdk::DragAction::COPY))
+                    {
+                        gdk::DragAction::COPY
+                    } else {
+                        gdk::DragAction::MOVE
+                    }
+                });
+                let w_btn_leave = row_btn.downgrade();
+                dt.connect_leave(move |_| {
+                    if let Some(b) = w_btn_leave.upgrade() {
+                        b.remove_css_class("bx-drop-hover");
+                    }
+                });
+                let dest = dest_dir.clone();
+                let w_drop = self.downgrade();
+                let w_btn_drop = row_btn.downgrade();
+                dt.connect_drop(move |target, val, _, _| {
+                    if let Some(b) = w_btn_drop.upgrade() {
+                        b.remove_css_class("bx-drop-hover");
+                    }
+                    let Some(win) = Self::from_weak(&w_drop) else {
+                        return false;
+                    };
+                    let is_move = target
+                        .current_drop()
+                        .map(|d| {
+                            d.actions().contains(gdk::DragAction::MOVE)
+                                && !d.actions().contains(gdk::DragAction::COPY)
+                        })
+                        .unwrap_or(false);
+                    let valid = filter_valid_drop_sources(
+                        extract_paths_from_drop_value(val),
+                        &dest,
+                        is_move,
+                    );
+                    if valid.is_empty() {
+                        return false;
+                    }
+                    let kind = if is_move {
+                        TransferOpKind::Move
+                    } else {
+                        TransferOpKind::Copy
+                    };
+                    win.enqueue_transfer(kind, valid, Some(dest.clone()), false);
+                    true
+                });
+                row_btn.add_controller(dt);
+            }
+            VirtualLocation::Trash => {
+                let dt = DropTarget::new(
+                    glib::Type::INVALID,
+                    gdk::DragAction::MOVE | gdk::DragAction::COPY,
+                );
+                dt.set_types(&supported_drop_types());
+                let w_btn_enter = row_btn.downgrade();
+                dt.connect_enter(move |_, _, _| {
+                    if let Some(b) = w_btn_enter.upgrade() {
+                        b.add_css_class("bx-drop-hover");
+                    }
+                    gdk::DragAction::MOVE
+                });
+                let w_btn_leave = row_btn.downgrade();
+                dt.connect_leave(move |_| {
+                    if let Some(b) = w_btn_leave.upgrade() {
+                        b.remove_css_class("bx-drop-hover");
+                    }
+                });
+                let w_drop = self.downgrade();
+                let w_btn_drop = row_btn.downgrade();
+                dt.connect_drop(move |_, val, _, _| {
+                    if let Some(b) = w_btn_drop.upgrade() {
+                        b.remove_css_class("bx-drop-hover");
+                    }
+                    let Some(win) = Self::from_weak(&w_drop) else {
+                        return false;
+                    };
+                    let paths = extract_paths_from_drop_value(val);
+                    if paths.is_empty() {
+                        return false;
+                    }
+                    win.trash_or_delete_in_trash(paths);
+                    true
+                });
+                row_btn.add_controller(dt);
+            }
+            _ => {}
+        }
+
         container.append(&row_btn);
     }
 
@@ -3206,9 +3359,11 @@ impl BanyuxFilesWindow {
             PaneContextAction::BookmarkFolder(dir) => self.add_folder_bookmark(&dir),
             PaneContextAction::NewFolder => self.prompt_new_folder(),
             PaneContextAction::NewEmptyFile => self.prompt_new_empty_file(),
+            PaneContextAction::NewFromTemplate(kind) => self.prompt_new_from_template(kind),
             PaneContextAction::Cut(paths) => self.set_clipboard(paths, ClipboardMode::Cut),
             PaneContextAction::Copy(paths) => self.set_clipboard(paths, ClipboardMode::Copy),
             PaneContextAction::PasteInto(dest) => self.paste_clipboard_into(dest),
+            PaneContextAction::PasteClipboardImage(dest) => self.paste_clipboard_image_into(dest),
             PaneContextAction::Rename(entry) => self.prompt_rename(entry),
             PaneContextAction::BulkRename(paths) => {
                 let w_done = self.downgrade();
@@ -3229,6 +3384,32 @@ impl BanyuxFilesWindow {
                 self.refresh_all();
             }
             PaneContextAction::CreateSymlink(entry) => self.prompt_create_symlink(entry),
+            PaneContextAction::ToggleExecutable(path, make_exec) => {
+                match toggle_executable_bit(&path, make_exec) {
+                    Ok(next_mode) => {
+                        let flag_lbl = if make_exec { "+x" } else { "-x" };
+                        self.inner.status_lbl.set_text(&format!(
+                            "Updated executable permission ({flag_lbl}, mode {:04o}).",
+                            next_mode & 0o7777
+                        ));
+                        self.inner.info_panel.invalidate_cache();
+                        self.refresh_all();
+                    }
+                    Err(e) => {
+                        show_message_dialog(
+                            &self.inner.window,
+                            "Executable Permission",
+                            &e.to_string(),
+                        );
+                    }
+                }
+            }
+            PaneContextAction::RunExecutableInTerminal(path) => {
+                let term_cfg = self.inner.core.config().terminal_executable;
+                if let Err(e) = open_executable_in_terminal(&path, term_cfg.as_deref()) {
+                    show_message_dialog(&self.inner.window, "Run in Terminal", &e.to_string());
+                }
+            }
             PaneContextAction::Compress(paths) => {
                 let dest = self
                     .active_location()
@@ -3358,6 +3539,9 @@ impl BanyuxFilesWindow {
                     show_message_dialog(&self.inner.window, &spec.label, &e.to_string());
                 }
             }
+            PaneContextAction::VerifyChecksums(path) => {
+                show_checksum_dialog(&self.inner.window, &path);
+            }
             PaneContextAction::Properties(path) => self.open_properties(&path),
             PaneContextAction::SelectAll => {
                 self.with_active_pane(|p| p.select_all());
@@ -3415,6 +3599,10 @@ impl BanyuxFilesWindow {
     }
 
     fn prompt_new_empty_file(&self) {
+        self.prompt_new_from_template(FileTemplateKind::Empty);
+    }
+
+    fn prompt_new_from_template(&self, kind: FileTemplateKind) {
         let Some(cur_dir) = self
             .active_location()
             .as_filesystem_path()
@@ -3422,21 +3610,40 @@ impl BanyuxFilesWindow {
         else {
             return;
         };
+        let (title, initial_name) = match kind {
+            FileTemplateKind::Empty => ("Create Empty File", "untitled.txt"),
+            FileTemplateKind::ShellScript => ("Create Shell Script", "script.sh"),
+            FileTemplateKind::PythonScript => ("Create Python Script", "script.py"),
+            FileTemplateKind::Markdown => ("Create Markdown File", "notes.md"),
+            FileTemplateKind::Json => ("Create JSON File", "data.json"),
+            FileTemplateKind::MukutistWorkflow => ("Create MukutistSh Workflow", "workflow.mkti"),
+        };
         let w = self.downgrade();
         show_text_prompt_dialog(
             &self.inner.window,
-            "Create Empty File",
+            title,
             "File Name:",
-            "untitled.txt",
+            initial_name,
             "Create",
             move |name| {
-                create_empty_file(&cur_dir, &name)
-                    .map(|_| {
-                        if let Some(win) = Self::from_weak(&w) {
-                            win.refresh_all();
-                        }
-                    })
-                    .map_err(|e| e.to_string())
+                if kind == FileTemplateKind::Empty {
+                    create_empty_file(&cur_dir, &name)
+                } else {
+                    create_file_from_template(&cur_dir, &name, kind)
+                }
+                .map(|created| {
+                    if let Some(win) = Self::from_weak(&w) {
+                        win.inner.status_lbl.set_text(&format!(
+                            "Created {}",
+                            created
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| created.display().to_string())
+                        ));
+                        win.refresh_all();
+                    }
+                })
+                .map_err(|e| e.to_string())
             },
         );
     }
@@ -3526,12 +3733,13 @@ impl BanyuxFilesWindow {
     }
 
     fn set_clipboard(&self, paths: Vec<PathBuf>, mode: ClipboardMode) {
-        let text = paths
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.copy_text_to_system_clipboard(&text);
+        if let Some(display) = gdk::Display::default() {
+            if let Some(provider) =
+                build_clipboard_files_provider(&paths, mode == ClipboardMode::Cut)
+            {
+                let _ = display.clipboard().set_content(Some(&provider));
+            }
+        }
         let count = paths.len();
         let verb = match mode {
             ClipboardMode::Copy => "Copied",
@@ -3547,26 +3755,165 @@ impl BanyuxFilesWindow {
     }
 
     fn paste_clipboard_into(&self, dest_dir: PathBuf) {
-        let (paths, mode) = {
-            let mut clip = self.inner.clipboard.borrow_mut();
-            let Some(m) = clip.mode.clone() else {
+        let is_local_clip = gdk::Display::default()
+            .map(|d| d.clipboard().is_local())
+            .unwrap_or(true);
+        if is_local_clip {
+            let local_pair = {
+                let mut clip = self.inner.clipboard.borrow_mut();
+                if let Some(m) = clip.mode.clone() {
+                    if !clip.paths.is_empty() {
+                        let p = clip.paths.clone();
+                        if m == ClipboardMode::Cut {
+                            clip.paths.clear();
+                            clip.mode = None;
+                        }
+                        Some((p, m))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((paths, mode)) = local_pair {
+                let kind = match mode {
+                    ClipboardMode::Copy => TransferOpKind::Copy,
+                    ClipboardMode::Cut => TransferOpKind::Move,
+                };
+                self.enqueue_transfer(kind, paths, Some(dest_dir), false);
+                return;
+            }
+        }
+
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let clipboard = display.clipboard();
+        let formats = clipboard.formats();
+        let w = self.downgrade();
+
+        if formats.contain_mime_type("x-special/gnome-copied-files") {
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((stream, _)) = clipboard
+                    .read_future(&["x-special/gnome-copied-files"], glib::Priority::DEFAULT)
+                    .await
+                {
+                    if let Ok(bytes) = stream
+                        .read_bytes_future(1024 * 1024, glib::Priority::DEFAULT)
+                        .await
+                    {
+                        if let Some((is_cut, paths)) = parse_gnome_copied_files(bytes.as_ref()) {
+                            if let Some(win) = Self::from_weak(&w) {
+                                let kind = if is_cut {
+                                    TransferOpKind::Move
+                                } else {
+                                    TransferOpKind::Copy
+                                };
+                                win.enqueue_transfer(kind, paths, Some(dest_dir), false);
+                            }
+                        }
+                    }
+                }
+            });
+        } else if formats.contains_type(gdk::FileList::static_type()) {
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok(val) = clipboard
+                    .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
+                    .await
+                {
+                    if let Ok(fl) = val.get::<gdk::FileList>() {
+                        let paths: Vec<PathBuf> =
+                            fl.files().into_iter().filter_map(|f| f.path()).collect();
+                        if !paths.is_empty() {
+                            if let Some(win) = Self::from_weak(&w) {
+                                win.enqueue_transfer(
+                                    TransferOpKind::Copy,
+                                    paths,
+                                    Some(dest_dir),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        } else if formats.contain_mime_type("text/uri-list") {
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((stream, _)) = clipboard
+                    .read_future(&["text/uri-list"], glib::Priority::DEFAULT)
+                    .await
+                {
+                    if let Ok(bytes) = stream
+                        .read_bytes_future(1024 * 1024, glib::Priority::DEFAULT)
+                        .await
+                    {
+                        if let Ok(text) = std::str::from_utf8(bytes.as_ref()) {
+                            let paths = parse_uri_or_path_lines(text);
+                            if !paths.is_empty() {
+                                if let Some(win) = Self::from_weak(&w) {
+                                    win.enqueue_transfer(
+                                        TransferOpKind::Copy,
+                                        paths,
+                                        Some(dest_dir),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        } else if formats.contains_type(gdk::Texture::static_type())
+            || formats.contain_mime_type("image/png")
+            || formats.contain_mime_type("image/jpeg")
+        {
+            self.paste_clipboard_image_into(dest_dir);
+        }
+    }
+
+    fn paste_clipboard_image_into(&self, dest_dir: PathBuf) {
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let clipboard = display.clipboard();
+        let w = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let Some(win) = Self::from_weak(&w) else {
                 return;
             };
-            if clip.paths.is_empty() {
-                return;
+            match clipboard.read_texture_future().await {
+                Ok(Some(tex)) => match save_texture_to_png_file(&tex, &dest_dir) {
+                    Ok(saved_path) => {
+                        let fname = saved_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| saved_path.display().to_string());
+                        win.inner
+                            .status_lbl
+                            .set_text(&format!("Saved clipboard image as {fname}"));
+                        win.refresh_all();
+                    }
+                    Err(e) => {
+                        show_message_dialog(&win.inner.window, "Paste Clipboard Image", &e);
+                    }
+                },
+                Ok(None) => {
+                    show_message_dialog(
+                        &win.inner.window,
+                        "Paste Clipboard Image",
+                        "No image found on the system clipboard.",
+                    );
+                }
+                Err(e) => {
+                    show_message_dialog(
+                        &win.inner.window,
+                        "Paste Clipboard Image",
+                        &e.to_string(),
+                    );
+                }
             }
-            let p = clip.paths.clone();
-            if m == ClipboardMode::Cut {
-                clip.paths.clear();
-                clip.mode = None;
-            }
-            (p, m)
-        };
-        let kind = match mode {
-            ClipboardMode::Copy => TransferOpKind::Copy,
-            ClipboardMode::Cut => TransferOpKind::Move,
-        };
-        self.enqueue_transfer(kind, paths, Some(dest_dir), false);
+        });
     }
 
     fn copy_text_to_system_clipboard(&self, text: &str) {
@@ -3726,8 +4073,13 @@ impl BanyuxFilesWindow {
     }
 
     fn adjust_icon_zoom(&self, delta: i32) {
+        let cur = self.inner.core.config().icon_size_px as i32;
+        self.set_icon_zoom((cur + delta).clamp(32, 128) as u32);
+    }
+
+    fn set_icon_zoom(&self, px: u32) {
         let mut cfg = self.inner.core.config();
-        cfg.icon_size_px = (cfg.icon_size_px as i32 + delta).clamp(32, 128) as u32;
+        cfg.icon_size_px = px.clamp(32, 128);
         if let Ok(clean) = self.inner.core.update_config(cfg) {
             if let Some(p) = self.inner.primary_pane.borrow().as_ref() {
                 p.apply_preferences(clean.click_activation, clean.icon_size_px);

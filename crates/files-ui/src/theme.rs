@@ -599,6 +599,37 @@ popover button.bx-danger-btn:hover {
   background-color: alpha(@danger_color, 0.16);
   border-color: alpha(@danger_color, 0.35);
 }
+
+.bx-drop-hover {
+  background-color: @accent_soft;
+  outline: 2px solid @accent_border;
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.bx-quick-filter-bar {
+  background-color: @bg_toolbar;
+  border-bottom: 1px solid @border_subtle;
+  padding: 5px 10px;
+}
+
+.bx-hash-match {
+  background-color: alpha(#22c55e, 0.18);
+  border: 1px solid alpha(#22c55e, 0.55);
+  color: #4ade80;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-weight: 700;
+}
+
+.bx-hash-mismatch {
+  background-color: alpha(@danger_color, 0.18);
+  border: 1px solid alpha(@danger_color, 0.55);
+  color: @danger_color;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-weight: 700;
+}
 "#;
 
 thread_local! {

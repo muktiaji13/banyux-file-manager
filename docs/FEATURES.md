@@ -32,3 +32,11 @@
   - **Recent Files (`recent-files://`) & Recent Locations (`recent://`)**: Parses system-wide Freedesktop `~/.local/share/recently-used.xbel` merged with app SQLite history.
   - **Devices with Disk Capacity Bars**: Enumerates `/proc/mounts` block partitions (`root`, `boot`, `efi`, external USB/NVMe) + GIO/UDisks2 removable drives (`udisksctl` + `gio mount`) with live Cobalt usage progress bars.
 - **Hardened Multi-Format Archives**: Create, inspect, and extract `.zip`, `.tar`, `.tar.gz`, `.tar.zst` (Zstandard), `.tar.xz`, and `.7z` asynchronously via the background Transfer Queue with strict Zip-Slip/Tar-Slip traversal protection.
+
+## 5. Cross-App Drag & Drop, System Clipboard & Productivity Utilities
+- **Real Cross-Application File Drag & Drop (`GdkFileList` + `GFile` + `text/uri-list`)**: Drag files and folders directly from BANYUX File Manager into browsers (file upload dialogs), chat apps, code editors, media players, and external file managers across both Wayland/XDG Portal and X11, plus drop files onto any subfolder card, Places row, Bookmarked folder, or Trash in the sidebar.
+- **System File & Screenshot Clipboard (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`)**: Copies and pastes genuine `GdkFileList` / `x-special/gnome-copied-files` / `text/uri-list` items across desktop file managers, and saves copied clipboard images or screenshots directly as `Clipboard_<timestamp>.png`.
+- **Instant Live Quick Filter (`Ctrl+I` or `/`)**: Zero-disk-I/O in-memory filename and type filtering per pane with live match counter (`X / Y`) and `Escape` reset.
+- **Streaming SHA-256 & MD5 Checksum Verifier**: Computes SHA-256 and MD5 in bounded chunks with progress bar, 1-click copy buttons, and automatic sidecar `.sha256` / `.md5` / `SHA256SUMS` comparison, accessible from the file context menu and Properties dialog.
+- **Script Templates & Executable (`+x`) Tools**: Create starter Shell (`.sh`), Python (`.py`), or Markdown (`.md`) files directly from the background menu, toggle `+x` permissions in one click, and run executables directly in terminal.
+- **Instant Zoom (`Ctrl+Scroll`, `Ctrl++`, `Ctrl+-`, `Ctrl+0`)**: Adjust or reset icon sizes smoothly from the keyboard, View menu, or mouse wheel.

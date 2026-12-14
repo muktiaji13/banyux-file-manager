@@ -7,12 +7,17 @@
 // - Details List (`ColumnView` with full-color icons, folder item counts, and permissions)
 // - Compact List (`GridView` multi-column horizontal layout)
 
+use crate::dnd_clipboard::{
+    build_drag_content_provider, clipboard_has_image, extract_paths_from_drop_value,
+    filter_valid_drop_sources, supported_drop_types,
+};
 use crate::item_object::FileEntryObject;
 use crate::panels::apply_rich_icon_to_image;
 use files_core::archive::detect_archive_format;
 use files_core::config::{ClickActivation, CustomActionSpec, SortKey, SortOrder, ViewMode};
 use files_core::fs_listing::{format_bytes, format_timestamp_local, EntryCategory, FileEntry};
 use files_core::navigation::VirtualLocation;
+use files_core::ops::FileTemplateKind;
 use files_core::FileManagerCore;
 use gtk4::gdk;
 use gtk4::gio;
@@ -20,13 +25,14 @@ use gtk4::glib::{self, WeakRef};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, ColumnView, ColumnViewColumn, ColumnViewSorter, CustomSorter,
-    DragSource, DropTarget, GestureClick, GridView, Image, Label, ListItem, MultiSelection,
-    Orientation, Picture, PolicyType, Popover, PropagationPhase, ScrolledWindow, Separator,
-    SignalListItemFactory, SortType, Stack, Widget,
+    DragSource, DropTarget, Entry, EventControllerKey, EventControllerScroll,
+    EventControllerScrollFlags, GestureClick, GridView, IconLookupFlags, IconTheme, Image, Label,
+    ListItem, MultiSelection, Orientation, Picture, PolicyType, Popover, PropagationPhase,
+    ScrolledWindow, Separator, SignalListItemFactory, SortType, Stack, TextDirection, Widget,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -42,13 +48,17 @@ pub enum PaneContextAction {
     BookmarkFolder(PathBuf),
     NewFolder,
     NewEmptyFile,
+    NewFromTemplate(FileTemplateKind),
     Cut(Vec<PathBuf>),
     Copy(Vec<PathBuf>),
     PasteInto(PathBuf),
+    PasteClipboardImage(PathBuf),
     Rename(FileEntry),
     BulkRename(Vec<PathBuf>),
     Duplicate(PathBuf),
     CreateSymlink(FileEntry),
+    ToggleExecutable(PathBuf, bool),
+    RunExecutableInTerminal(PathBuf),
     Compress(Vec<PathBuf>),
     ExtractHere(PathBuf),
     ExtractTo(PathBuf),
@@ -59,6 +69,7 @@ pub enum PaneContextAction {
     CopyPaths(Vec<PathBuf>),
     CopyUris(Vec<PathBuf>),
     CustomAction(CustomActionSpec, Vec<PathBuf>),
+    VerifyChecksums(PathBuf),
     Properties(PathBuf),
     SelectAll,
     Reload,
@@ -75,13 +86,18 @@ pub struct FilePaneView {
     network_banner: GtkBox,
     search_banner: GtkBox,
     search_banner_lbl: Label,
+    filter_bar: GtkBox,
+    filter_entry: Entry,
+    filter_count_lbl: Label,
     notice_bar: GtkBox,
     notice_lbl: Label,
+    base_notice: Rc<RefCell<Option<String>>>,
     view_stack: Stack,
     details_view: ColumnView,
     icons_view: GridView,
     compact_view: GridView,
     store: gio::ListStore,
+    unfiltered_entries: Rc<RefCell<Vec<FileEntry>>>,
     selection: MultiSelection,
     current_location: Rc<RefCell<VirtualLocation>>,
     is_search_mode: Rc<Cell<bool>>,
@@ -101,6 +117,7 @@ pub struct PaneCallbacks {
     pub on_connect_remote: Rc<dyn Fn()>,
     pub on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
     pub on_sort_changed: Rc<dyn Fn(SortKey, SortOrder)>,
+    pub on_zoom_delta: Rc<dyn Fn(i32)>,
     pub has_clipboard_items: Rc<dyn Fn() -> bool>,
 }
 
@@ -206,6 +223,32 @@ impl FilePaneView {
         notice_bar.append(&notice_lbl);
         root.append(&notice_bar);
 
+        // Live Quick Filter Bar (Ctrl+I or '/')
+        let filter_bar = GtkBox::new(Orientation::Horizontal, 6);
+        filter_bar.add_css_class("bx-quick-filter-bar");
+        filter_bar.set_visible(false);
+        let filter_icon = Image::from_icon_name("edit-find-symbolic");
+        filter_icon.set_pixel_size(14);
+        let filter_entry = Entry::new();
+        filter_entry.set_hexpand(true);
+        filter_entry.set_placeholder_text(Some(
+            "Quick filter current folder (type name or type, Esc to clear)...",
+        ));
+        let filter_count_lbl = Label::new(None);
+        filter_count_lbl.add_css_class("bx-muted");
+        let filter_close_btn = Button::from_icon_name("window-close-symbolic");
+        filter_close_btn.add_css_class("bx-tab-btn");
+        filter_close_btn.set_tooltip_text(Some("Clear Quick Filter (Esc)"));
+        filter_bar.append(&filter_icon);
+        filter_bar.append(&filter_entry);
+        filter_bar.append(&filter_count_lbl);
+        filter_bar.append(&filter_close_btn);
+        root.append(&filter_bar);
+
+        let current_location = Rc::new(RefCell::new(initial_loc));
+        let weak_loc = Rc::downgrade(&current_location);
+        let unfiltered_entries = Rc::new(RefCell::new(Vec::new()));
+        let base_notice = Rc::new(RefCell::new(None));
         let icon_size_px = Rc::new(Cell::new(cfg.icon_size_px));
         let right_click_hit_item = Rc::new(Cell::new(false));
         let (thumb_tx, thumb_rx_raw) = mpsc::channel::<(PathBuf, PathBuf)>();
@@ -221,6 +264,8 @@ impl FilePaneView {
             cfg.click_activation,
             right_click_hit_item.clone(),
             cb.on_sort_changed.clone(),
+            cb.on_drop_paths.clone(),
+            weak_loc.clone(),
         );
         let details_scroll = ScrolledWindow::new();
         details_scroll.set_hexpand(true);
@@ -241,6 +286,8 @@ impl FilePaneView {
             thumb_targets.clone(),
             thumb_workers,
             thumb_timer_running,
+            cb.on_drop_paths.clone(),
+            weak_loc.clone(),
         );
         let icons_scroll = ScrolledWindow::new();
         icons_scroll.set_hexpand(true);
@@ -255,6 +302,8 @@ impl FilePaneView {
             &store,
             cfg.click_activation,
             right_click_hit_item.clone(),
+            cb.on_drop_paths.clone(),
+            weak_loc,
         );
         let compact_scroll = ScrolledWindow::new();
         compact_scroll.set_hexpand(true);
@@ -280,15 +329,20 @@ impl FilePaneView {
             network_banner,
             search_banner,
             search_banner_lbl,
+            filter_bar,
+            filter_entry,
+            filter_count_lbl,
             notice_bar,
             notice_lbl,
+            base_notice,
             view_stack,
             details_view,
             icons_view,
             compact_view,
             store,
+            unfiltered_entries,
             selection,
-            current_location: Rc::new(RefCell::new(initial_loc)),
+            current_location,
             is_search_mode: Rc::new(Cell::new(false)),
             icon_size_px,
             active_context_popover: Rc::new(RefCell::new(None)),
@@ -304,6 +358,7 @@ impl FilePaneView {
             &empty_trash_btn,
             &reveal_btn,
             &exit_search_btn,
+            &filter_close_btn,
         );
         pane
     }
@@ -316,6 +371,7 @@ impl FilePaneView {
         empty_trash_btn: &Button,
         reveal_btn: &Button,
         exit_search_btn: &Button,
+        filter_close_btn: &Button,
     ) {
         let focus_click = GestureClick::builder().button(0).build();
         {
@@ -408,16 +464,14 @@ impl FilePaneView {
         self.view_stack.add_controller(right_click);
 
         let drop_target = DropTarget::new(
-            glib::Type::STRING,
+            glib::Type::INVALID,
             gdk::DragAction::COPY | gdk::DragAction::MOVE,
         );
+        drop_target.set_types(&supported_drop_types());
         {
             let p_drop = self.clone();
             let cb_drop = cb.clone();
             drop_target.connect_drop(move |target, val, _, _| {
-                let Ok(raw) = val.get::<String>() else {
-                    return false;
-                };
                 let Some(dest_dir) = p_drop
                     .current_location
                     .borrow()
@@ -426,7 +480,7 @@ impl FilePaneView {
                 else {
                     return false;
                 };
-                let parsed = parse_dropped_paths(&raw);
+                let parsed = extract_paths_from_drop_value(val);
                 if parsed.is_empty() {
                     return false;
                 }
@@ -437,11 +491,63 @@ impl FilePaneView {
                             && !d.actions().contains(gdk::DragAction::COPY)
                     })
                     .unwrap_or(false);
-                (cb_drop.on_drop_paths)(parsed, dest_dir, is_move);
+                let valid = filter_valid_drop_sources(parsed, &dest_dir, is_move);
+                if valid.is_empty() {
+                    return false;
+                }
+                (cb_drop.on_drop_paths)(valid, dest_dir, is_move);
                 true
             });
         }
         self.view_stack.add_controller(drop_target);
+
+        let zoom_scroll = EventControllerScroll::builder()
+            .flags(EventControllerScrollFlags::VERTICAL)
+            .propagation_phase(PropagationPhase::Capture)
+            .build();
+        {
+            let cb_zoom = cb.clone();
+            zoom_scroll.connect_scroll(move |ctrl, _, dy| {
+                if ctrl
+                    .current_event_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK)
+                {
+                    if dy < 0.0 {
+                        (cb_zoom.on_zoom_delta)(8);
+                    } else if dy > 0.0 {
+                        (cb_zoom.on_zoom_delta)(-8);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        self.view_stack.add_controller(zoom_scroll);
+
+        {
+            let p_flt = self.clone();
+            self.filter_entry.connect_changed(move |_| {
+                p_flt.apply_quick_filter_in_memory();
+            });
+        }
+        {
+            let p_cls = self.clone();
+            filter_close_btn.connect_clicked(move |_| {
+                p_cls.clear_quick_filter();
+            });
+        }
+        {
+            let p_esc = self.clone();
+            let key_ctrl = EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    p_esc.clear_quick_filter();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            self.filter_entry.add_controller(key_ctrl);
+        }
     }
 
     pub fn set_active_visual(&self, active: bool, split_visible: bool) {
@@ -501,20 +607,96 @@ impl FilePaneView {
             self.search_banner.set_visible(false);
         }
 
+        *self.base_notice.borrow_mut() = notice.map(str::to_string);
+        *self.unfiltered_entries.borrow_mut() = entries.to_vec();
+        self.apply_quick_filter_in_memory();
+    }
+
+    pub fn toggle_quick_filter(&self) {
+        if self.filter_bar.is_visible() {
+            self.clear_quick_filter();
+        } else {
+            self.open_quick_filter();
+        }
+    }
+
+    pub fn open_quick_filter(&self) {
+        self.filter_bar.set_visible(true);
+        self.apply_quick_filter_in_memory();
+        self.filter_entry.grab_focus();
+    }
+
+    pub fn set_quick_filter_text(&self, text: &str) {
+        if text.is_empty() {
+            self.clear_quick_filter();
+        } else {
+            self.filter_bar.set_visible(true);
+            self.filter_entry.set_text(text);
+        }
+    }
+
+    pub fn clear_quick_filter(&self) {
+        let had_text = !self.filter_entry.text().is_empty();
+        if had_text {
+            self.filter_entry.set_text("");
+        }
+        self.filter_bar.set_visible(false);
+        if !had_text {
+            self.apply_quick_filter_in_memory();
+        }
+    }
+
+    fn apply_quick_filter_in_memory(&self) {
+        let all = self.unfiltered_entries.borrow();
+        let needle = if self.filter_bar.is_visible() {
+            self.filter_entry.text().trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+
+        let objects: Vec<FileEntryObject> = if needle.is_empty() {
+            all.iter().cloned().map(FileEntryObject::new).collect()
+        } else {
+            all.iter()
+                .filter(|e| {
+                    e.name.to_ascii_lowercase().contains(&needle)
+                        || e.category.type_label().to_ascii_lowercase().contains(&needle)
+                })
+                .cloned()
+                .map(FileEntryObject::new)
+                .collect()
+        };
+
+        let matched = objects.len();
+        let total = all.len();
+        let loc_is_network = matches!(*self.current_location.borrow(), VirtualLocation::Network);
+        let notice = self.base_notice.borrow().clone();
+
         if let Some(msg) = notice {
-            self.notice_lbl.set_text(msg);
+            self.notice_lbl.set_text(&msg);
             self.notice_bar.set_visible(true);
-        } else if entries.is_empty() && !matches!(loc, VirtualLocation::Network) {
-            self.notice_lbl.set_text("Folder is empty");
+        } else if matched == 0 && !loc_is_network {
+            if !needle.is_empty() && total > 0 {
+                self.notice_lbl.set_text("No items match quick filter");
+            } else {
+                self.notice_lbl.set_text("Folder is empty");
+            }
             self.notice_bar.set_visible(true);
         } else {
             self.notice_bar.set_visible(false);
         }
 
+        if self.filter_bar.is_visible() {
+            if needle.is_empty() {
+                self.filter_count_lbl.set_text(&format!("{total} items"));
+            } else {
+                self.filter_count_lbl
+                    .set_text(&format!("{matched} / {total}"));
+            }
+        }
+
         self.store.remove_all();
-        if !entries.is_empty() {
-            let objects: Vec<FileEntryObject> =
-                entries.iter().cloned().map(FileEntryObject::new).collect();
+        if !objects.is_empty() {
             self.store.extend_from_slice(&objects);
         }
     }
@@ -670,10 +852,32 @@ impl FilePaneView {
             if let Some(cur_dir) = loc.as_filesystem_path().map(Path::to_path_buf) {
                 add_item("New Folder...", PaneContextAction::NewFolder, false);
                 add_item("New Empty File...", PaneContextAction::NewEmptyFile, false);
+                add_item(
+                    "New Shell Script (.sh)...",
+                    PaneContextAction::NewFromTemplate(FileTemplateKind::ShellScript),
+                    false,
+                );
+                add_item(
+                    "New Python Script (.py)...",
+                    PaneContextAction::NewFromTemplate(FileTemplateKind::PythonScript),
+                    false,
+                );
+                add_item(
+                    "New Markdown (.md)...",
+                    PaneContextAction::NewFromTemplate(FileTemplateKind::Markdown),
+                    false,
+                );
                 if (cb.has_clipboard_items)() {
                     add_item(
                         "Paste",
                         PaneContextAction::PasteInto(cur_dir.clone()),
+                        false,
+                    );
+                }
+                if clipboard_has_image() {
+                    add_item(
+                        "Paste Clipboard Image (.png)",
+                        PaneContextAction::PasteClipboardImage(cur_dir.clone()),
                         false,
                     );
                 }
@@ -747,6 +951,32 @@ impl FilePaneView {
                     PaneContextAction::OpenWith(item.clone()),
                     false,
                 );
+                let is_exec = (item.mode_raw & 0o111) != 0 && !item.is_symlink;
+                let lower_name = item.name.to_ascii_lowercase();
+                let script_like = lower_name.ends_with(".sh")
+                    || lower_name.ends_with(".py")
+                    || lower_name.ends_with(".appimage")
+                    || lower_name.ends_with(".mkti")
+                    || lower_name.ends_with(".run");
+                if is_exec {
+                    add_item(
+                        "Run in Terminal",
+                        PaneContextAction::RunExecutableInTerminal(item.path.clone()),
+                        false,
+                    );
+                }
+                if !item.is_symlink && (is_exec || script_like) {
+                    let lbl = if is_exec {
+                        "Remove Executable (-x)"
+                    } else {
+                        "Make Executable (+x)"
+                    };
+                    add_item(
+                        lbl,
+                        PaneContextAction::ToggleExecutable(item.path.clone(), !is_exec),
+                        false,
+                    );
+                }
             }
             if self.is_search_mode.get()
                 || matches!(loc, VirtualLocation::RecentFiles | VirtualLocation::Recent)
@@ -841,6 +1071,13 @@ impl FilePaneView {
                 PaneContextAction::DeletePermanently(vec![item.path.clone()]),
                 true,
             );
+            if !item.is_dir {
+                add_item(
+                    "Checksums (SHA-256 / MD5)...",
+                    PaneContextAction::VerifyChecksums(item.path.clone()),
+                    false,
+                );
+            }
             add_item(
                 "Properties & Permissions",
                 PaneContextAction::Properties(item.path.clone()),
@@ -947,22 +1184,6 @@ fn for_each_activate(
     }
 }
 
-fn parse_dropped_paths(raw: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let body = raw.strip_prefix("banyux-paths:\n").unwrap_or(raw);
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let p = PathBuf::from(trimmed.strip_prefix("file://").unwrap_or(trimmed));
-        if p.is_absolute() {
-            out.push(p);
-        }
-    }
-    out
-}
-
 fn format_folder_count_or_size(entry: &FileEntry) -> String {
     if entry.is_dir {
         match entry.folder_item_count {
@@ -1025,48 +1246,191 @@ fn attach_item_pointer_controllers(
         let drag_src = DragSource::builder()
             .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE)
             .build();
-        let weak_item = item.downgrade();
-        let weak_sel = selection.downgrade();
-        let weak_store = store.downgrade();
-        drag_src.connect_prepare(move |_, _, _| {
-            let (Some(li), Some(sel), Some(st)) = (
-                weak_item.upgrade(),
-                weak_sel.upgrade(),
-                weak_store.upgrade(),
-            ) else {
-                return None;
-            };
-            let pos = li.position();
-            if pos != gtk4::INVALID_LIST_POSITION && !sel.is_selected(pos) {
-                sel.select_item(pos, true);
-            }
-            let bitset = sel.selection();
-            let count = bitset.size();
-            if count == 0 {
-                return None;
-            }
-            let mut payload = String::from("banyux-paths:\n");
-            let mut any = false;
-            for idx in 0..count {
-                let p_idx = bitset.nth(idx as u32);
-                if let Some(obj) = st.item(p_idx).and_downcast::<FileEntryObject>() {
-                    payload.push_str(&obj.entry().path.to_string_lossy());
-                    payload.push('\n');
-                    any = true;
+        {
+            let weak_item = item.downgrade();
+            let weak_sel = selection.downgrade();
+            let weak_store = store.downgrade();
+            drag_src.connect_prepare(move |_, _, _| {
+                let (Some(li), Some(sel), Some(st)) = (
+                    weak_item.upgrade(),
+                    weak_sel.upgrade(),
+                    weak_store.upgrade(),
+                ) else {
+                    return None;
+                };
+                let pos = li.position();
+                if pos != gtk4::INVALID_LIST_POSITION && !sel.is_selected(pos) {
+                    sel.select_item(pos, true);
                 }
-            }
-            any.then(|| gdk::ContentProvider::for_value(&payload.to_value()))
-        });
+                let bitset = sel.selection();
+                let count = bitset.size();
+                if count == 0 {
+                    return None;
+                }
+                let mut paths = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    let p_idx = bitset.nth(idx as u32);
+                    if let Some(obj) = st.item(p_idx).and_downcast::<FileEntryObject>() {
+                        paths.push(obj.entry().path);
+                    }
+                }
+                build_drag_content_provider(&paths)
+            });
+        }
+        {
+            let weak_sel = selection.downgrade();
+            let weak_store = store.downgrade();
+            let weak_widget = widget.as_ref().downgrade();
+            drag_src.connect_drag_begin(move |src, _| {
+                let (Some(sel), Some(st)) = (weak_sel.upgrade(), weak_store.upgrade()) else {
+                    return;
+                };
+                let bitset = sel.selection();
+                let count = bitset.size();
+                let icon_name = if count > 1 {
+                    "emblem-documents"
+                } else if count == 1 {
+                    let p_idx = bitset.nth(0);
+                    match st.item(p_idx).and_downcast::<FileEntryObject>() {
+                        Some(obj) if obj.entry().is_dir => "folder",
+                        _ => "text-x-generic",
+                    }
+                } else {
+                    return;
+                };
+                let display_opt = weak_widget
+                    .upgrade()
+                    .map(|w| w.display())
+                    .or_else(gdk::Display::default);
+                if let Some(display) = display_opt {
+                    let paintable = IconTheme::for_display(&display).lookup_icon(
+                        icon_name,
+                        &[],
+                        36,
+                        1,
+                        TextDirection::None,
+                        IconLookupFlags::empty(),
+                    );
+                    src.set_icon(Some(&paintable), 16, 16);
+                }
+            });
+        }
         widget.as_ref().add_controller(drag_src);
     }
 }
 
+fn target_folder_for_list_item(
+    item: &ListItem,
+    weak_loc: &Weak<RefCell<VirtualLocation>>,
+) -> Option<PathBuf> {
+    if let Some(loc) = weak_loc.upgrade() {
+        if matches!(*loc.borrow(), VirtualLocation::Trash) {
+            return None;
+        }
+    }
+    let obj = item.item().and_downcast::<FileEntryObject>()?;
+    let entry = obj.entry();
+    (entry.is_dir && !entry.is_broken_symlink).then_some(entry.path)
+}
+
+fn attach_folder_item_drop_target(
+    widget: &impl IsA<Widget>,
+    item: &ListItem,
+    weak_loc: Weak<RefCell<VirtualLocation>>,
+    on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+) {
+    let dt = DropTarget::new(
+        glib::Type::INVALID,
+        gdk::DragAction::COPY | gdk::DragAction::MOVE,
+    );
+    dt.set_types(&supported_drop_types());
+
+    {
+        let weak_item = item.downgrade();
+        let wl = weak_loc.clone();
+        dt.connect_accept(move |_, _| {
+            weak_item
+                .upgrade()
+                .and_then(|li| target_folder_for_list_item(&li, &wl))
+                .is_some()
+        });
+    }
+    {
+        let weak_item = item.downgrade();
+        let wl = weak_loc.clone();
+        let weak_w = widget.as_ref().downgrade();
+        dt.connect_enter(move |target, _, _| {
+            let is_dir = weak_item
+                .upgrade()
+                .and_then(|li| target_folder_for_list_item(&li, &wl))
+                .is_some();
+            if is_dir {
+                if let Some(w) = weak_w.upgrade() {
+                    w.add_css_class("bx-drop-hover");
+                }
+                if target
+                    .current_drop()
+                    .is_some_and(|d| d.actions().contains(gdk::DragAction::COPY))
+                {
+                    gdk::DragAction::COPY
+                } else {
+                    gdk::DragAction::MOVE
+                }
+            } else {
+                gdk::DragAction::empty()
+            }
+        });
+    }
+    {
+        let weak_w = widget.as_ref().downgrade();
+        dt.connect_leave(move |_| {
+            if let Some(w) = weak_w.upgrade() {
+                w.remove_css_class("bx-drop-hover");
+            }
+        });
+    }
+    {
+        let weak_item = item.downgrade();
+        let wl = weak_loc;
+        let weak_w = widget.as_ref().downgrade();
+        dt.connect_drop(move |target, val, _, _| {
+            if let Some(w) = weak_w.upgrade() {
+                w.remove_css_class("bx-drop-hover");
+            }
+            let Some(dest_dir) = weak_item
+                .upgrade()
+                .and_then(|li| target_folder_for_list_item(&li, &wl))
+            else {
+                return false;
+            };
+            let parsed = extract_paths_from_drop_value(val);
+            let is_move = target
+                .current_drop()
+                .map(|d| {
+                    d.actions().contains(gdk::DragAction::MOVE)
+                        && !d.actions().contains(gdk::DragAction::COPY)
+                })
+                .unwrap_or(false);
+            let valid = filter_valid_drop_sources(parsed, &dest_dir, is_move);
+            if valid.is_empty() {
+                return false;
+            }
+            on_drop_paths(valid, dest_dir, is_move);
+            true
+        });
+    }
+    widget.as_ref().add_controller(dt);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_details_column_view(
     selection: &MultiSelection,
     store: &gio::ListStore,
     click_mode: ClickActivation,
     right_click_hit: Rc<Cell<bool>>,
     on_sort_changed: Rc<dyn Fn(SortKey, SortOrder)>,
+    on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+    weak_loc: Weak<RefCell<VirtualLocation>>,
 ) -> ColumnView {
     let cv = ColumnView::new(Some(selection.clone()));
     cv.set_show_row_separators(false);
@@ -1080,6 +1444,8 @@ fn build_details_column_view(
         let sel_c = selection.clone();
         let st_c = store.clone();
         let hit_c = right_click_hit.clone();
+        let drop_c = on_drop_paths.clone();
+        let wl_c = weak_loc.clone();
         name_factory.connect_setup(move |_, obj| {
             let Some(item) = obj.downcast_ref::<ListItem>() else {
                 return;
@@ -1101,6 +1467,7 @@ fn build_details_column_view(
             row.append(&lbl);
             row.append(&sym_badge);
             attach_item_pointer_controllers(&row, item, &sel_c, &st_c, &hit_c, true);
+            attach_folder_item_drop_target(&row, item, wl_c.clone(), drop_c.clone());
             item.set_child(Some(&row));
         });
     }
@@ -1146,6 +1513,8 @@ fn build_details_column_view(
         selection,
         store,
         &right_click_hit,
+        on_drop_paths.clone(),
+        weak_loc.clone(),
         |e| format_folder_count_or_size(&e),
     );
     col_size.set_fixed_width(86);
@@ -1162,6 +1531,8 @@ fn build_details_column_view(
         selection,
         store,
         &right_click_hit,
+        on_drop_paths.clone(),
+        weak_loc.clone(),
         |e| concise_card_type_label(&e),
     );
     col_type.set_fixed_width(106);
@@ -1178,6 +1549,8 @@ fn build_details_column_view(
         selection,
         store,
         &right_click_hit,
+        on_drop_paths.clone(),
+        weak_loc.clone(),
         |e| format_timestamp_local(e.modified_epoch),
     );
     col_mod.set_fixed_width(134);
@@ -1194,6 +1567,8 @@ fn build_details_column_view(
         selection,
         store,
         &right_click_hit,
+        on_drop_paths,
+        weak_loc,
         |e| e.permissions_rwx,
     );
     col_perm.set_fixed_width(96);
@@ -1230,6 +1605,7 @@ fn build_details_column_view(
     cv
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_text_column<F>(
     title: &str,
     align: Align,
@@ -1237,6 +1613,8 @@ fn build_text_column<F>(
     selection: &MultiSelection,
     store: &gio::ListStore,
     right_click_hit: &Rc<Cell<bool>>,
+    on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+    weak_loc: Weak<RefCell<VirtualLocation>>,
     extractor: F,
 ) -> ColumnViewColumn
 where
@@ -1247,6 +1625,8 @@ where
         let sel_c = selection.clone();
         let st_c = store.clone();
         let hit_c = right_click_hit.clone();
+        let drop_c = on_drop_paths;
+        let wl_c = weak_loc;
         factory.connect_setup(move |_, obj| {
             let Some(item) = obj.downcast_ref::<ListItem>() else {
                 return;
@@ -1259,7 +1639,8 @@ where
             if muted {
                 lbl.add_css_class("bx-muted");
             }
-            attach_item_pointer_controllers(&lbl, item, &sel_c, &st_c, &hit_c, false);
+            attach_item_pointer_controllers(&lbl, item, &sel_c, &st_c, &hit_c, true);
+            attach_folder_item_drop_target(&lbl, item, wl_c.clone(), drop_c.clone());
             item.set_child(Some(&lbl));
         });
     }
@@ -1291,12 +1672,16 @@ fn build_icons_grid_view(
     thumb_targets: Rc<RefCell<Vec<ThumbTarget>>>,
     thumb_workers: Arc<AtomicUsize>,
     thumb_timer_running: Rc<Cell<bool>>,
+    on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+    weak_loc: Weak<RefCell<VirtualLocation>>,
 ) -> GridView {
     let factory = SignalListItemFactory::new();
     {
         let sel_c = selection.clone();
         let st_c = store.clone();
         let hit_c = right_click_hit;
+        let drop_c = on_drop_paths;
+        let wl_c = weak_loc;
         factory.connect_setup(move |_, obj| {
             let Some(item) = obj.downcast_ref::<ListItem>() else {
                 return;
@@ -1335,6 +1720,7 @@ fn build_icons_grid_view(
             card.append(&title_lbl);
             card.append(&sub_lbl);
             attach_item_pointer_controllers(&card, item, &sel_c, &st_c, &hit_c, true);
+            attach_folder_item_drop_target(&card, item, wl_c.clone(), drop_c.clone());
             item.set_child(Some(&card));
         });
     }
@@ -1488,12 +1874,16 @@ fn build_compact_grid_view(
     store: &gio::ListStore,
     click_mode: ClickActivation,
     right_click_hit: Rc<Cell<bool>>,
+    on_drop_paths: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+    weak_loc: Weak<RefCell<VirtualLocation>>,
 ) -> GridView {
     let factory = SignalListItemFactory::new();
     {
         let sel_c = selection.clone();
         let st_c = store.clone();
         let hit_c = right_click_hit;
+        let drop_c = on_drop_paths;
+        let wl_c = weak_loc;
         factory.connect_setup(move |_, obj| {
             let Some(item) = obj.downcast_ref::<ListItem>() else {
                 return;
@@ -1518,6 +1908,7 @@ fn build_compact_grid_view(
             row.append(&name_lbl);
             row.append(&size_lbl);
             attach_item_pointer_controllers(&row, item, &sel_c, &st_c, &hit_c, true);
+            attach_folder_item_drop_target(&row, item, wl_c.clone(), drop_c.clone());
             item.set_child(Some(&row));
         });
     }

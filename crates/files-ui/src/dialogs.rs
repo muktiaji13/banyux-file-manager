@@ -4,6 +4,7 @@
 use crate::panels::clear_box;
 use crate::theme::apply_theme;
 use files_core::archive::ArchiveFormat;
+use files_core::checksum::{compute_file_digests, detect_expected_checksum_from_sidecar};
 use files_core::config::{
     ArchiveBackendPreference, ClickActivation, CustomActionSpec, FolderOpenBehavior, SortKey,
     SortOrder, ThemePreference, ViewMode,
@@ -18,13 +19,19 @@ use files_core::ops::{
 use files_core::search::rebuild_search_index_for_directory;
 use files_core::transfer::{TransferOpKind, TransferRequest};
 use files_core::FileManagerCore;
+use gtk4::gdk;
+use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Box as GtkBox, Button, CheckButton, DropDown, Entry, Grid, Label, Notebook, Orientation,
-    ScrolledWindow, SpinButton, StringList, Window,
+    ProgressBar, ScrolledWindow, SpinButton, StringList, Window,
 };
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 pub fn show_message_dialog(parent: &impl IsA<Window>, title: &str, message: &str) {
     let win = Window::builder()
@@ -475,6 +482,15 @@ pub fn show_properties_dialog(parent: &impl IsA<Window>, path: &Path, on_updated
     err_lbl.set_xalign(0.0);
 
     if !entry.is_symlink {
+        let exec_quick_opt = if !entry.is_dir {
+            let cb = CheckButton::with_label("Allow executing file as program (+x)");
+            cb.set_active((entry.mode_raw & 0o111) != 0);
+            vbox.append(&cb);
+            Some(cb)
+        } else {
+            None
+        };
+
         let perm_head = Label::new(Some("UNIX PERMISSIONS"));
         perm_head.add_css_class("bx-section-title");
         perm_head.set_xalign(0.0);
@@ -502,11 +518,36 @@ pub fn show_properties_dialog(parent: &impl IsA<Window>, path: &Path, on_updated
             pgrid.attach(&cb, col, row, 1, 1);
             checks.push((mask, cb));
         }
+        if let Some(exec_quick) = &exec_quick_opt {
+            let owner_exec = checks[2].1.clone();
+            let group_exec = checks[5].1.clone();
+            let other_exec = checks[8].1.clone();
+            exec_quick.connect_toggled(move |q| {
+                let on = q.is_active();
+                owner_exec.set_active(on);
+                if !on {
+                    group_exec.set_active(false);
+                    other_exec.set_active(false);
+                }
+            });
+        }
         vbox.append(&pgrid);
         vbox.append(&err_lbl);
 
         let btn_row = GtkBox::new(Orientation::Horizontal, 8);
-        btn_row.set_halign(gtk4::Align::End);
+        if !entry.is_dir {
+            let hash_btn = Button::with_label("Checksums (SHA-256 / MD5)...");
+            let w_hash = win.clone();
+            let hash_path = entry.path.clone();
+            hash_btn.connect_clicked(move |_| {
+                show_checksum_dialog(&w_hash, &hash_path);
+            });
+            btn_row.append(&hash_btn);
+        }
+        let spacer = GtkBox::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        btn_row.append(&spacer);
+
         let close_btn = Button::with_label("Cancel");
         let w_c = win.clone();
         close_btn.connect_clicked(move |_| w_c.close());
@@ -1153,4 +1194,225 @@ fn make_labeled_row(label_txt: &str, widget: &impl IsA<gtk4::Widget>) -> GtkBox 
     row.append(&lbl);
     row.append(widget);
     row
+}
+
+pub fn show_checksum_dialog(parent: &impl IsA<Window>, path: &Path) {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    let win = Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title(format!("Checksums - {file_name}"))
+        .default_width(560)
+        .build();
+    win.add_css_class("bx-files-window");
+
+    let vbox = GtkBox::new(Orientation::Vertical, 10);
+    vbox.set_margin_top(16);
+    vbox.set_margin_bottom(16);
+    vbox.set_margin_start(16);
+    vbox.set_margin_end(16);
+
+    let file_lbl = Label::new(Some(&path.display().to_string()));
+    file_lbl.add_css_class("bx-muted");
+    file_lbl.set_xalign(0.0);
+    file_lbl.set_wrap(true);
+    file_lbl.set_selectable(true);
+    vbox.append(&file_lbl);
+
+    let progress_bar = ProgressBar::new();
+    progress_bar.set_show_text(true);
+    progress_bar.set_text(Some("Computing SHA-256 and MD5..."));
+    vbox.append(&progress_bar);
+
+    let make_hash_row = |label: &str| -> (GtkBox, Entry, Button) {
+        let r = GtkBox::new(Orientation::Horizontal, 8);
+        let l = Label::new(Some(label));
+        l.set_width_request(76);
+        l.set_xalign(0.0);
+        let ent = Entry::new();
+        ent.set_editable(false);
+        ent.set_hexpand(true);
+        ent.set_text("Calculating...");
+        let copy_btn = Button::with_label("Copy");
+        copy_btn.set_sensitive(false);
+        let ent_c = ent.clone();
+        copy_btn.connect_clicked(move |_| {
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(ent_c.text().as_str());
+            }
+        });
+        r.append(&l);
+        r.append(&ent);
+        r.append(&copy_btn);
+        (r, ent, copy_btn)
+    };
+
+    let (sha_row, sha_entry, sha_copy) = make_hash_row("SHA-256:");
+    let (md5_row, md5_entry, md5_copy) = make_hash_row("MD5:");
+    vbox.append(&sha_row);
+    vbox.append(&md5_row);
+
+    let sidecar = detect_expected_checksum_from_sidecar(path);
+    let verify_head = Label::new(Some("VERIFY AGAINST EXPECTED HASH"));
+    verify_head.add_css_class("bx-section-title");
+    verify_head.set_xalign(0.0);
+    vbox.append(&verify_head);
+
+    let expected_entry = Entry::new();
+    expected_entry.set_placeholder_text(Some(
+        "Paste expected SHA-256 or MD5 digest (auto-loaded from .sha256/.md5 if present)...",
+    ));
+    if let Some((algo, hex)) = &sidecar {
+        expected_entry.set_text(hex);
+        expected_entry.set_tooltip_text(Some(&format!("Auto-detected {algo} sidecar")));
+    }
+    vbox.append(&expected_entry);
+
+    let verdict_lbl = Label::new(Some("Waiting for digest calculation..."));
+    verdict_lbl.set_xalign(0.0);
+    vbox.append(&verdict_lbl);
+
+    let computed_pair: Rc<RefCell<Option<(String, String)>>> = Rc::new(RefCell::new(None));
+    let update_verdict = {
+        let exp_e = expected_entry.clone();
+        let v_lbl = verdict_lbl.clone();
+        let pair_ref = computed_pair.clone();
+        Rc::new(move || {
+            v_lbl.remove_css_class("bx-hash-match");
+            v_lbl.remove_css_class("bx-hash-mismatch");
+            let expected = exp_e
+                .text()
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let guard = pair_ref.borrow();
+            let Some((sha_hex, md5_hex)) = guard.as_ref() else {
+                v_lbl.set_text("Computing digests...");
+                return;
+            };
+            if expected.is_empty() {
+                v_lbl.set_text("Digests ready. Paste an expected hash above to compare.");
+            } else if expected == *sha_hex {
+                v_lbl.add_css_class("bx-hash-match");
+                v_lbl.set_text("MATCH (SHA-256 verified)");
+            } else if expected == *md5_hex {
+                v_lbl.add_css_class("bx-hash-match");
+                v_lbl.set_text("MATCH (MD5 verified)");
+            } else {
+                v_lbl.add_css_class("bx-hash-mismatch");
+                v_lbl.set_text("MISMATCH: Hash does not match SHA-256 or MD5");
+            }
+        })
+    };
+
+    {
+        let uv = update_verdict.clone();
+        expected_entry.connect_changed(move |_| uv());
+    }
+
+    let btn_row = GtkBox::new(Orientation::Horizontal, 8);
+    btn_row.set_halign(gtk4::Align::End);
+    let close_btn = Button::with_label("Close");
+    let w_close = win.clone();
+    close_btn.connect_clicked(move |_| w_close.close());
+    btn_row.append(&close_btn);
+    vbox.append(&btn_row);
+
+    win.set_child(Some(&vbox));
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let cancel_close = cancel_flag.clone();
+        win.connect_close_request(move |_| {
+            cancel_close.store(true, Ordering::Relaxed);
+            glib::Propagation::Proceed
+        });
+    }
+
+    enum HashMsg {
+        Progress(u64, u64),
+        Done(Result<(String, String, u64), String>),
+    }
+
+    let (tx, rx) = mpsc::channel::<HashMsg>();
+    let target_path = path.to_path_buf();
+    let cancel_bg = cancel_flag;
+    std::thread::spawn(move || {
+        let mut last_pct = 101u64;
+        let res = compute_file_digests(&target_path, &cancel_bg, |done, total| {
+            let pct = if total > 0 {
+                done.saturating_mul(100) / total
+            } else {
+                100
+            };
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = tx.send(HashMsg::Progress(done, total));
+            }
+        });
+        let mapped = res
+            .map(|d| (d.sha256, d.md5, d.size_bytes))
+            .map_err(|e| e.to_string());
+        let _ = tx.send(HashMsg::Done(mapped));
+    });
+
+    let p_bar = progress_bar;
+    let s_ent = sha_entry;
+    let m_ent = md5_entry;
+    let s_cp = sha_copy;
+    let m_cp = md5_copy;
+    let v_lbl = verdict_lbl;
+    let uv_done = update_verdict;
+    let pair_done = computed_pair;
+    let w_weak = win.downgrade();
+
+    glib::timeout_add_local(Duration::from_millis(60), move || {
+        if w_weak.upgrade().is_none() {
+            return glib::ControlFlow::Break;
+        }
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                HashMsg::Progress(done, total) => {
+                    let frac = if total > 0 {
+                        (done as f64 / total as f64).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    p_bar.set_fraction(frac);
+                    p_bar.set_text(Some(&format!(
+                        "{:.1}% ({} / {})",
+                        frac * 100.0,
+                        format_bytes(done),
+                        format_bytes(total)
+                    )));
+                }
+                HashMsg::Done(Ok((sha_hex, md5_hex, size_bytes))) => {
+                    p_bar.set_fraction(1.0);
+                    p_bar.set_text(Some(&format!("Completed ({})", format_bytes(size_bytes))));
+                    s_ent.set_text(&sha_hex);
+                    m_ent.set_text(&md5_hex);
+                    s_cp.set_sensitive(true);
+                    m_cp.set_sensitive(true);
+                    *pair_done.borrow_mut() = Some((sha_hex, md5_hex));
+                    uv_done();
+                    return glib::ControlFlow::Break;
+                }
+                HashMsg::Done(Err(err_msg)) => {
+                    p_bar.set_text(Some("Failed"));
+                    v_lbl.add_css_class("bx-hash-mismatch");
+                    v_lbl.set_text(&format!("Error: {err_msg}"));
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+
+    win.present();
 }

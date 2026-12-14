@@ -789,6 +789,51 @@ pub fn open_directory_in_terminal(
     Ok(term_bin)
 }
 
+pub fn open_executable_in_terminal(
+    executable: &Path,
+    configured_terminal: Option<&str>,
+) -> FilesResult<PathBuf> {
+    let meta = fs::metadata(executable)?;
+    if !meta.is_file() {
+        return Err(FilesError::InvalidInput(format!(
+            "'{}' is not a regular file",
+            executable.display()
+        )));
+    }
+    let work_dir = executable
+        .parent()
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| Path::new("/"));
+    let term_bin = resolve_terminal_executable(configured_terminal).ok_or_else(|| {
+        FilesError::Unsupported(
+            "No terminal emulator found. Configure a terminal executable in Settings -> Advanced."
+                .into(),
+        )
+    })?;
+    let term_name = term_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let exec_flag = match term_name {
+        "gnome-terminal" | "ptyxis" => "--",
+        _ => "-e",
+    };
+
+    Command::new(&term_bin)
+        .current_dir(work_dir)
+        .arg(exec_flag)
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg("\"$1\"; rc=$?; printf '\\n[Exited with code %d] Press Enter to close... ' \"$rc\"; read -r _")
+        .arg("banyux-run")
+        .arg(executable)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(term_bin)
+}
+
 /// Builds a safe direct `execve` argument vector for a user-defined Custom Action without invoking a shell.
 pub fn build_custom_action_argv(
     spec: &CustomActionSpec,

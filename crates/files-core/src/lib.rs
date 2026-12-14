@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mukutist
 
 pub mod archive;
+pub mod checksum;
 pub mod config;
 pub mod db;
 pub mod desktop;

@@ -118,6 +118,105 @@ pub fn create_empty_file(parent_dir: &Path, name: &str) -> FilesResult<PathBuf> 
     Ok(target)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTemplateKind {
+    Empty,
+    ShellScript,
+    PythonScript,
+    Markdown,
+    Json,
+    MukutistWorkflow,
+}
+
+impl FileTemplateKind {
+    pub fn default_extension(self) -> Option<&'static str> {
+        match self {
+            Self::Empty => None,
+            Self::ShellScript => Some("sh"),
+            Self::PythonScript => Some("py"),
+            Self::Markdown => Some("md"),
+            Self::Json => Some("json"),
+            Self::MukutistWorkflow => Some("mkti"),
+        }
+    }
+
+    pub fn initial_contents(self, stem: &str) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::ShellScript => format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\n\n# {stem}\necho \"Running {stem}...\"\n"
+            ),
+            Self::PythonScript => format!(
+                "#!/usr/bin/env python3\n\n\"\"\"{stem} script.\"\"\"\n\n\ndef main() -> int:\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
+            ),
+            Self::Markdown => format!("# {stem}\n\n"),
+            Self::Json => "{\n  \n}\n".to_string(),
+            Self::MukutistWorkflow => format!("# {stem} (MukutistSh Workflow)\n\n"),
+        }
+    }
+
+    pub fn is_executable_by_default(self) -> bool {
+        matches!(self, Self::ShellScript | Self::PythonScript)
+    }
+}
+
+pub fn create_file_from_template(
+    parent_dir: &Path,
+    name: &str,
+    kind: FileTemplateKind,
+) -> FilesResult<PathBuf> {
+    let clean = validate_single_filename(name)?;
+    let final_name = match kind.default_extension() {
+        Some(ext) if !clean.to_ascii_lowercase().ends_with(&format!(".{ext}")) => {
+            format!("{clean}.{ext}")
+        }
+        _ => clean.to_string(),
+    };
+    let clean_final = validate_single_filename(&final_name)?;
+    let target = parent_dir.join(clean_final);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(FilesError::AlreadyExists(target.display().to_string()));
+    }
+    let stem = Path::new(clean_final)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| clean_final.to_string());
+    let mode = if kind.is_executable_by_default() {
+        0o755
+    } else {
+        0o644
+    };
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)?;
+    let body = kind.initial_contents(&stem);
+    if !body.is_empty() {
+        f.write_all(body.as_bytes())?;
+    }
+    f.flush()?;
+    Ok(target)
+}
+
+pub fn toggle_executable_bit(path: &Path, make_exec: bool) -> FilesResult<u32> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(FilesError::Unsupported(
+            "Executable flag can only be toggled on regular files".into(),
+        ));
+    }
+    let current = lmeta.mode() & 0o7777;
+    let next = if make_exec {
+        current | ((current & 0o444) >> 2) | 0o100
+    } else {
+        current & !0o111
+    };
+    set_unix_permissions(path, next)?;
+    Ok(next)
+}
+
 pub fn rename_item(source: &Path, new_name: &str) -> FilesResult<PathBuf> {
     let clean = validate_single_filename(new_name)?;
     let parent = source
