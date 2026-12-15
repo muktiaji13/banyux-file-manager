@@ -200,31 +200,151 @@ fn run_programmatic_api_suite(core: &FileManagerCore, workspace: &Path, sub_docs
             "clearing quick filter must restore all 4 entries"
         );
 
-        // Drag ContentProvider must export genuine GdkFileList / text/uri-list without text/plain!
+        // Drag ContentProvider must export text/uri-list WITHOUT leaking text/plain or portal transfer MIME types.
+        let read_provider_mime = |provider: &gtk4::gdk::ContentProvider, mime: &str| -> Vec<u8> {
+            let mem = gtk4::gio::MemoryOutputStream::new_resizable();
+            let ctx = glib::MainContext::default();
+            ctx.block_on(provider.write_mime_type_future(
+                mime,
+                &mem,
+                glib::Priority::DEFAULT,
+            ))
+            .expect("write_mime_type_future must succeed");
+            mem.close(gtk4::gio::Cancellable::NONE).expect("close mem stream");
+            mem.steal_as_bytes().to_vec()
+        };
+
         let drag_provider = files_ui::dnd_clipboard::build_drag_content_provider(&[
             workspace_clone.join("notes.txt"),
             workspace_clone.join("alpha.rs"),
         ])
         .expect("drag ContentProvider");
         let formats = drag_provider.formats();
+        let serialized_drag = formats.clone().union_serialize_mime_types();
         assert!(
-            formats.contains_type(gtk4::gdk::FileList::static_type())
-                || formats.contain_mime_type("text/uri-list"),
-            "drag payload must advertise GdkFileList or text/uri-list, got {:?}",
+            formats.contain_mime_type("text/uri-list"),
+            "drag payload must advertise text/uri-list, got {:?}",
             formats.mime_types()
         );
         assert!(
-            !formats.contain_mime_type("text/plain")
-                && !formats.contain_mime_type("text/plain;charset=utf-8"),
-            "drag payload must NOT advertise text/plain so browsers and external apps receive real files"
+            !serialized_drag.contain_mime_type("text/plain")
+                && !serialized_drag.contain_mime_type("text/plain;charset=utf-8")
+                && !serialized_drag.contain_mime_type("application/vnd.portal.filetransfer"),
+            "drag payload must NOT serialize text/plain or portal transfer types, got {:?}",
+            serialized_drag.mime_types()
         );
-        let raw_val = gtk4::gdk::prelude::ContentProviderExtManual::value(
-            &drag_provider,
-            gtk4::gdk::FileList::static_type(),
-        )
-        .expect("ContentProvider must yield a GdkFileList value");
-        let extracted = files_ui::dnd_clipboard::extract_paths_from_drop_value(&raw_val);
+        let raw_uris = String::from_utf8(read_provider_mime(&drag_provider, "text/uri-list"))
+            .expect("valid utf8 uri-list");
+        let extracted = files_ui::dnd_clipboard::parse_uri_or_path_lines(&raw_uris);
         assert_eq!(extracted.len(), 2);
+
+        // Clipboard ContentProvider: single image copy exports image/png + file formats and NEVER leaks text/plain.
+        let clip_tmp = tempfile::TempDir::new().expect("clip temp dir");
+        let png_path = clip_tmp.path().join("shot.png");
+        let jpg_path = clip_tmp.path().join("photo.jpg");
+        let px_bytes = glib::Bytes::from_owned(vec![0x20, 0x90, 0xff, 0xff].repeat(16));
+        let mem_tex = gtk4::gdk::MemoryTexture::new(
+            4,
+            4,
+            gtk4::gdk::MemoryFormat::R8g8b8a8,
+            &px_bytes,
+            16,
+        );
+        fs::write(&png_path, mem_tex.save_to_png_bytes().as_ref()).expect("write png");
+        let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_bytes(
+            &px_bytes,
+            gtk4::gdk_pixbuf::Colorspace::Rgb,
+            true,
+            8,
+            4,
+            4,
+            16,
+        );
+        let jpg_raw = pixbuf
+            .save_to_bufferv("jpeg", &[])
+            .expect("encode jpeg");
+        fs::write(&jpg_path, &jpg_raw).expect("write jpg");
+
+        for img_path in [&png_path, &jpg_path] {
+            let clip_img = files_ui::dnd_clipboard::build_clipboard_files_provider(
+                &[img_path.clone()],
+                false,
+            )
+            .expect("image clipboard provider");
+            let clip_fmts = clip_img.formats();
+            let clip_ser = clip_fmts.union_serialize_mime_types();
+            assert!(
+                clip_ser.contain_mime_type("image/png"),
+                "copied image {} must advertise image/png, got {:?}",
+                img_path.display(),
+                clip_ser.mime_types()
+            );
+            assert!(
+                clip_ser.contain_mime_type("x-special/gnome-copied-files")
+                    && clip_ser.contain_mime_type("text/uri-list"),
+                "copied image {} must preserve file clipboard types",
+                img_path.display()
+            );
+            assert!(
+                !clip_ser.contain_mime_type("text/plain")
+                    && !clip_ser.contain_mime_type("text/plain;charset=utf-8"),
+                "copied image {} must NOT leak text/plain paths, got {:?}",
+                img_path.display(),
+                clip_ser.mime_types()
+            );
+            let out_png = read_provider_mime(&clip_img, "image/png");
+            assert!(out_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(out_png))
+                .expect("clipboard image/png bytes must decode cleanly");
+        }
+
+        let clip_cut = files_ui::dnd_clipboard::build_clipboard_files_provider(
+            &[png_path.clone()],
+            true,
+        )
+        .expect("cut clipboard provider");
+        assert!(
+            !clip_cut.formats().contain_mime_type("image/png"),
+            "cut operation must not export raw image/png payload"
+        );
+        let clip_txt = files_ui::dnd_clipboard::build_clipboard_files_provider(
+            &[workspace_clone.join("notes.txt")],
+            false,
+        )
+        .expect("txt clipboard provider");
+        let txt_ser = clip_txt.formats().union_serialize_mime_types();
+        assert!(
+            !txt_ser.contain_mime_type("image/png")
+                && !txt_ser.contain_mime_type("text/plain")
+                && !txt_ser.contain_mime_type("text/plain;charset=utf-8"),
+            "non-image copy must export file refs only without text/plain, got {:?}",
+            txt_ser.mime_types()
+        );
+
+        // Verify live view items attach DragSource in Capture phase so GridView rubberband does not swallow drags.
+        let mut all_widgets = Vec::new();
+        collect_widgets(&win.gtk_window().clone().upcast(), &mut all_widgets);
+        let mut found_capture_drag = false;
+        for w in &all_widgets {
+            let ctrls = w.observe_controllers();
+            for i in 0..ctrls.n_items() {
+                if let Some(ds) = ctrls
+                    .item(i)
+                    .and_then(|o| o.downcast::<gtk4::DragSource>().ok())
+                {
+                    assert_eq!(
+                        ds.propagation_phase(),
+                        gtk4::PropagationPhase::Capture,
+                        "item DragSource must run in Capture phase above GridView/ColumnView rubberband"
+                    );
+                    found_capture_drag = true;
+                }
+            }
+        }
+        assert!(
+            found_capture_drag,
+            "active pane must bind at least one item DragSource controller"
+        );
 
         win.open_search_with_query("quarterly_report");
         pump_events_for(260);
@@ -450,7 +570,12 @@ fn run_real_widget_clicks_after_activate_drop(core: &FileManagerCore, workspace:
                 find_button_by_tooltip(&gtk_win, "Toggle Information & Preview Panel")
                     .expect("find Info Panel toggle button");
             info_toggle_btn.emit_clicked();
-            pump_events_for(50);
+            for _ in 0..25 {
+                pump_events_for(20);
+                if info_panel_root.width() > 0 {
+                    break;
+                }
+            }
             assert!(
                 info_panel_root.is_visible(),
                 "Clicking 'i' button must open Right Information & Preview panel on demand"

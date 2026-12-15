@@ -27,30 +27,53 @@ pub fn build_uri_list(gio_files: &[gio::File]) -> String {
     out
 }
 
-/// Builds a drag `ContentProvider` advertising real file references (`GdkFileList`,
-/// `GFile`, and `text/uri-list`) without exporting `text/plain` path text.
+const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
+
+fn is_raster_image_extension(path: &std::path::Path) -> Option<String> {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico"))
+}
+
+fn encode_single_image_png_bytes(path: &std::path::Path) -> Option<glib::Bytes> {
+    let ext = is_raster_image_extension(path)?;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    if ext == "png" {
+        if let Ok(raw) = std::fs::read(path) {
+            if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Some(glib::Bytes::from_owned(raw));
+            }
+        }
+    }
+    let texture = gdk::Texture::from_file(&gio::File::for_path(path)).ok()?;
+    Some(texture.save_to_png_bytes())
+}
+
+/// Builds a drag `ContentProvider` advertising standard `text/uri-list` file
+/// references without `GdkFileList`/`GFile` auto-serializers (`text/plain;charset=utf-8`
+/// and portal filetransfer types), which cause Chromium/Electron targets to reject
+/// drops or treat them as plain path text. GTK4 `DropTarget`s deserialize
+/// `text/uri-list` into `GdkFileList` and `gio::File` natively.
 pub fn build_drag_content_provider(paths: &[PathBuf]) -> Option<gdk::ContentProvider> {
     if paths.is_empty() {
         return None;
     }
     let gio_files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
-    let file_list = gdk::FileList::from_array(&gio_files);
     let uri_list = build_uri_list(&gio_files);
-
-    let mut providers = Vec::with_capacity(3);
-    providers.push(gdk::ContentProvider::for_value(&file_list.to_value()));
-    if gio_files.len() == 1 {
-        providers.push(gdk::ContentProvider::for_value(&gio_files[0].to_value()));
-    }
-    providers.push(gdk::ContentProvider::for_bytes(
+    Some(gdk::ContentProvider::for_bytes(
         "text/uri-list",
         &glib::Bytes::from(uri_list.as_bytes()),
-    ));
-    Some(gdk::ContentProvider::new_union(&providers))
+    ))
 }
 
 /// Builds a system clipboard `ContentProvider` compatible with GTK/Nautilus,
-/// Dolphin/KDE, `text/uri-list` receivers, and terminals/editors (paths).
+/// Dolphin/KDE, and `text/uri-list` receivers, plus native `image/png` payloads
+/// when copying a single raster image so web browsers and Electron apps attach
+/// the image instead of pasting file path strings.
 pub fn build_clipboard_files_provider(
     paths: &[PathBuf],
     is_cut: bool,
@@ -59,7 +82,6 @@ pub fn build_clipboard_files_provider(
         return None;
     }
     let gio_files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
-    let file_list = gdk::FileList::from_array(&gio_files);
     let uri_list = build_uri_list(&gio_files);
 
     let mut gnome_payload = String::from(if is_cut { "cut" } else { "copy" });
@@ -68,27 +90,28 @@ pub fn build_clipboard_files_provider(
         gnome_payload.push_str(f.uri().as_str());
     }
 
-    let plain_paths = paths
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("\n");
-
     let kde_cut: &[u8] = if is_cut { b"1" } else { b"0" };
 
-    Some(gdk::ContentProvider::new_union(&[
-        gdk::ContentProvider::for_value(&file_list.to_value()),
-        gdk::ContentProvider::for_bytes(
-            "x-special/gnome-copied-files",
-            &glib::Bytes::from(gnome_payload.as_bytes()),
-        ),
-        gdk::ContentProvider::for_bytes("application/x-kde-cutselection", &glib::Bytes::from(kde_cut)),
-        gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from(uri_list.as_bytes())),
-        gdk::ContentProvider::for_bytes(
-            "text/plain;charset=utf-8",
-            &glib::Bytes::from(plain_paths.as_bytes()),
-        ),
-    ]))
+    let mut providers = Vec::with_capacity(4);
+    if !is_cut && paths.len() == 1 {
+        if let Some(png_bytes) = encode_single_image_png_bytes(&paths[0]) {
+            providers.push(gdk::ContentProvider::for_bytes("image/png", &png_bytes));
+        }
+    }
+    providers.push(gdk::ContentProvider::for_bytes(
+        "x-special/gnome-copied-files",
+        &glib::Bytes::from(gnome_payload.as_bytes()),
+    ));
+    providers.push(gdk::ContentProvider::for_bytes(
+        "application/x-kde-cutselection",
+        &glib::Bytes::from(kde_cut),
+    ));
+    providers.push(gdk::ContentProvider::for_bytes(
+        "text/uri-list",
+        &glib::Bytes::from(uri_list.as_bytes()),
+    ));
+
+    Some(gdk::ContentProvider::new_union(&providers))
 }
 
 pub fn supported_drop_types() -> [glib::Type; 3] {

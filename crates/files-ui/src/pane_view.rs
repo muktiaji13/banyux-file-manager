@@ -1245,6 +1245,8 @@ fn attach_item_pointer_controllers(
     if attach_drag {
         let drag_src = DragSource::builder()
             .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE)
+            .button(gdk::BUTTON_PRIMARY)
+            .propagation_phase(gtk4::PropagationPhase::Capture)
             .build();
         {
             let weak_item = item.downgrade();
